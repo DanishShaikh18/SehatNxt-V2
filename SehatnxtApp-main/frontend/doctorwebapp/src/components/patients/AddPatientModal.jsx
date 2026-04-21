@@ -8,8 +8,10 @@ import {
   fetchClinicMembers,
   fetchBookableDoctors,
   fetchAvailableSlots,
+  fetchScheduledBreaks,
   postWalkIn,
 } from '@/services/clinicApi';
+import { slotHasServerBreakFlag } from '@/lib/slotScheduledBreaks';
 import { getApiErrorDetail } from '@/lib/apiError';
 
 function todayLocalYyyyMmDd() {
@@ -44,6 +46,8 @@ export default function AddPatientModal({ isOpen, onClose, selectedDoctor, initi
   const [loadingMeta, setLoadingMeta] = useState(true);
   const [loadingSlots, setLoadingSlots] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  /** True when this doctor+today has any planned break (even if no slot row overlaps yet). */
+  const [dayHasScheduledBreaks, setDayHasScheduledBreaks] = useState(false);
 
   const inline = variant === 'inline';
 
@@ -123,13 +127,28 @@ export default function AddPatientModal({ isOpen, onClose, selectedDoctor, initi
     (async () => {
       setLoadingSlots(true);
       setSelectedSlot(null);
+      setDayHasScheduledBreaks(false);
       try {
         const day = todayLocalYyyyMmDd();
-        const res = await fetchAvailableSlots(doctorId, day);
-        if (!cancelled) setSlots(res.flat);
+        const res = await fetchAvailableSlots(doctorId, day, { clinicId: clinicId || undefined });
+        if (cancelled) return;
+        const flat = res.flat || [];
+        const hasFromSlots = flat.some((s) => slotHasServerBreakFlag(s));
+        let hasBreaks = hasFromSlots;
+        if (!hasBreaks && clinicId) {
+          try {
+            const br = await fetchScheduledBreaks(clinicId, { breakDate: day, doctorId });
+            hasBreaks = Array.isArray(br) && br.length > 0;
+          } catch {
+            hasBreaks = false;
+          }
+        }
+        setSlots(flat);
+        setDayHasScheduledBreaks(hasBreaks);
       } catch (err) {
         if (!cancelled) {
           setSlots([]);
+          setDayHasScheduledBreaks(false);
           toast.error(getApiErrorDetail(err, 'Could not load slots'));
         }
       } finally {
@@ -139,7 +158,7 @@ export default function AddPatientModal({ isOpen, onClose, selectedDoctor, initi
     return () => {
       cancelled = true;
     };
-  }, [profile, doctorId]);
+  }, [profile, doctorId, clinicId]);
 
   const doctorLabel = useMemo(() => {
     if (selectedDoctor) return selectedDoctor;
@@ -154,6 +173,14 @@ export default function AddPatientModal({ isOpen, onClose, selectedDoctor, initi
     const phoneDigits = phone.replace(/\D/g, '');
     if (phoneDigits.length < 10) {
       toast.error('Enter a valid phone number (at least 10 digits).');
+      return;
+    }
+    if (dayHasScheduledBreaks && !selectedSlot?.id) {
+      toast.error('This day has scheduled breaks. Pick a time slot above before assigning.');
+      return;
+    }
+    if (selectedSlot && slotHasServerBreakFlag(selectedSlot)) {
+      toast.error('That time is in a scheduled break. Pick another slot.');
       return;
     }
     setSubmitting(true);
@@ -297,32 +324,52 @@ export default function AddPatientModal({ isOpen, onClose, selectedDoctor, initi
           {loadingSlots ? (
             <p className="text-sm text-slate-500">Loading slots…</p>
           ) : slots.length === 0 ? (
-            <p className="text-sm text-slate-500">No slots for today — walk-in will use today&apos;s queue date without a slot.</p>
+            <div className="space-y-2">
+              <p className="text-sm text-slate-500">
+                No slots for today — walk-in can join the queue without a time only when there are no planned breaks.
+              </p>
+              {dayHasScheduledBreaks ? (
+                <p className="text-sm font-semibold text-amber-800">
+                  Planned breaks exist for today: you must pick a slot once the schedule shows times, or use Assign
+                  patient with the calendar view.
+                </p>
+              ) : null}
+            </div>
           ) : (
             <div className="grid grid-cols-4 gap-2 sm:grid-cols-4">
               {slots.map((slot) => {
-                const full = (slot.available ?? 0) <= 0;
+                const inBreak = slotHasServerBreakFlag(slot);
+                const full = inBreak || (slot.available ?? 0) <= 0;
                 const sel = selectedSlot?.id === slot.id;
                 return (
                   <button
                     key={slot.id}
                     type="button"
                     disabled={full}
-                    onClick={() => setSelectedSlot(slot)}
+                    onClick={() => {
+                      if (!inBreak) setSelectedSlot(slot);
+                    }}
                     className={`rounded-xl border py-2.5 text-xs font-semibold transition-all ${
-                      full
-                        ? 'cursor-not-allowed border-transparent bg-slate-100 text-slate-300 line-through'
-                        : sel
-                          ? 'border-[#2563eb] bg-[#2563eb] text-white shadow-sm'
-                          : 'border-slate-200 bg-white text-slate-700 hover:border-blue-300'
+                      inBreak
+                        ? 'cursor-not-allowed border-amber-200 bg-amber-50 text-amber-900'
+                        : full
+                          ? 'cursor-not-allowed border-transparent bg-slate-100 text-slate-300 line-through'
+                          : sel
+                            ? 'border-[#2563eb] bg-[#2563eb] text-white shadow-sm'
+                            : 'border-slate-200 bg-white text-slate-700 hover:border-blue-300'
                     }`}
                   >
-                    {slotTimeLabel(slot)}
+                    {inBreak ? 'Break' : slotTimeLabel(slot)}
                   </button>
                 );
               })}
             </div>
           )}
+          {dayHasScheduledBreaks && slots.length > 0 ? (
+            <p className="mt-2 text-xs font-medium text-amber-800">
+              This day has scheduled breaks — select a non-break slot (required for walk-in).
+            </p>
+          ) : null}
         </div>
 
         <div className="flex flex-col gap-3 pt-2 sm:flex-row">
@@ -338,7 +385,12 @@ export default function AddPatientModal({ isOpen, onClose, selectedDoctor, initi
           )}
           <button
             type="submit"
-            disabled={submitting || loadingMeta || !doctorId}
+            disabled={
+              submitting ||
+              loadingMeta ||
+              !doctorId ||
+              (dayHasScheduledBreaks && !selectedSlot?.id)
+            }
             className="flex-1 rounded-2xl bg-slate-900 py-3.5 text-sm font-semibold text-white shadow-sm transition-all hover:bg-[#2563eb] active:scale-[0.99] disabled:opacity-50"
           >
             {submitting ? 'Saving…' : patientType === 'new' ? 'Assign new patient' : 'Assign follow-up'}

@@ -47,6 +47,9 @@ export function logoutDoctorSession() {
   localStorage.removeItem(LS.is_owner);
   localStorage.removeItem(LS.is_staff_active);
   localStorage.removeItem(LS.pending_clinic_joins);
+  import('./pageNavCache')
+    .then((m) => m.invalidateAllPageNavCaches())
+    .catch(() => {});
   window.dispatchEvent(new Event('sehatnxt-session'));
 }
 

@@ -2,7 +2,7 @@
   "build": {
     "production": {
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://api.sehatnxt.com"
+        "EXPO_PUBLIC_API_URL": "https://sehat-nxt-backend-7vqsn.ondigitalocean.app"
       },
       "android": {
         "buildType": "apk"
@@ -10,7 +10,7 @@
     },
     "preview": {
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://api.sehatnxt.com"
+        "EXPO_PUBLIC_API_URL": "https://sehat-nxt-backend-7vqsn.ondigitalocean.app"
       },
       "android": {
         "buildType": "apk"

@@ -75,12 +75,21 @@ function applyWsEvent(prev: QueueTokenRow[], event: string, data: unknown): Queu
   if (event === 'token_booked' || event === 'walkin_added') {
     const row = data as QueueTokenRow;
     if (!row?.id) return prev;
-    if (prev.some((t) => t.id === row.id)) return prev;
+    const rid = String(row.id);
+    if (prev.some((t) => String(t.id) === rid)) return prev;
     return [...prev, row].sort((a, b) => a.token_number - b.token_number);
   }
   if (event === 'status_changed') {
     const row = data as QueueTokenRow;
-    return prev.map((t) => (t.id === row.id ? { ...t, ...row } : t));
+    if (!row?.id) return prev;
+    const rid = String(row.id);
+    return prev.map((t) => (String(t.id) === rid ? { ...t, ...row } : t));
+  }
+  if (event === 'token_cancelled') {
+    const row = data as QueueTokenRow;
+    if (!row?.id) return prev;
+    const rid = String(row.id);
+    return prev.filter((t) => String(t.id) !== rid);
   }
   return prev;
 }
@@ -170,9 +179,11 @@ const LiveTrackingScreen = ({ navigation }: { navigation: { goBack: () => void }
     };
   }, [resolveContext]);
 
-  const fetchQueueStatus = useCallback(async () => {
+  const fetchQueueStatus = useCallback(async (opts?: { silent?: boolean }) => {
     if (!ctx) return;
-    setLoadingQueue(true);
+    if (!opts?.silent) {
+      setLoadingQueue(true);
+    }
     setFetchErr(null);
     try {
       const list = await getQueue(ctx.doctorId, ctx.queueDate);
@@ -233,7 +244,7 @@ const LiveTrackingScreen = ({ navigation }: { navigation: { goBack: () => void }
 
     const sub = AppState.addEventListener('change', (next: AppStateStatus) => {
       if (appState.current.match(/inactive|background/) && next === 'active') {
-        fetchQueueStatus();
+        void fetchQueueStatus({ silent: true });
         void connect();
       }
       appState.current = next;

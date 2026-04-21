@@ -101,6 +101,8 @@ export default function JoinClinic() {
       if (!isReceptionist) {
         localStorage.setItem(LS.user_role, profile.is_clinic_owner ? 'owner' : 'doctor');
       }
+      const { invalidateAllPageNavCaches } = await import('@/lib/pageNavCache');
+      invalidateAllPageNavCaches();
       window.dispatchEvent(new Event('sehatnxt-session'));
       toast.success('Request sent — the main doctor will activate your access.');
       navigate('/staff-pending', { replace: true });

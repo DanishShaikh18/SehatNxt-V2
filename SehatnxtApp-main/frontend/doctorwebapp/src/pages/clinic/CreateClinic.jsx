@@ -180,6 +180,8 @@ export default function CreateClinic() {
         })
       );
       localStorage.setItem(LS.user_role, 'owner');
+      const { invalidateAllPageNavCaches } = await import('@/lib/pageNavCache');
+      invalidateAllPageNavCaches();
       window.dispatchEvent(new Event('sehatnxt-session'));
       toast.success('Clinic created. Welcome, Main Doctor.');
       navigate('/dashboard', { replace: true });

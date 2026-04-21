@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import date, datetime, time, timezone
 from typing import Any
@@ -22,15 +23,18 @@ from app.core.exceptions import (
     LiveQueueAccessDeniedError,
     NextAvailableSlotNotFoundError,
     QueueTokenNotFoundError,
+    SlotBlockedByBreakError,
     SlotFullError,
-    TokenShiftNotAllowedError,
     SlotNotFoundError,
     SlotTimePassedError,
+    TokenShiftNotAllowedError,
     UserNotFoundError,
+    WalkInSlotRequiredOnBreakDayError,
 )
 from app.models.clinic import Clinic
 from app.models.profile import Profile
 from app.models.queue import BookingType, QueueToken, TokenStatus
+from app.models.scheduled_break import DoctorScheduledBreak
 from app.models.slot import Slot
 from app.models.user import User, UserRole
 
@@ -82,6 +86,41 @@ async def _next_token_number(redis: aioredis.Redis, doctor_id: UUID, token_date:
     return number
 
 
+async def _doctor_has_scheduled_breaks(
+    db: AsyncSession,
+    doctor_id: UUID,
+    day: date,
+) -> bool:
+    """Any planned break for this doctor+day (doctor-wide — avoids clinic_id mismatch blocking enforcement)."""
+    r = await db.execute(
+        select(DoctorScheduledBreak.id).where(
+            DoctorScheduledBreak.doctor_id == doctor_id,
+            DoctorScheduledBreak.break_date == day,
+        ).limit(1)
+    )
+    return r.scalar_one_or_none() is not None
+
+
+async def _slot_overlaps_scheduled_break(
+    db: AsyncSession,
+    doctor_id: UUID,
+    day: date,
+    slot_start: time,
+    slot_end: time,
+) -> bool:
+    """True if slot wall time overlaps any scheduled break for this doctor+day (doctor-wide)."""
+    r = await db.execute(
+        select(DoctorScheduledBreak).where(
+            DoctorScheduledBreak.doctor_id == doctor_id,
+            DoctorScheduledBreak.break_date == day,
+        )
+    )
+    for br in r.scalars().all():
+        if slot_start < br.end_time and slot_end > br.start_time:
+            return True
+    return False
+
+
 # ──────────────────── Online booking (patient) ────────────────────
 
 async def book_token(
@@ -108,6 +147,15 @@ async def book_token(
     # Check capacity
     if slot.booked_count >= slot.max_patients:
         raise SlotFullError()
+
+    if await _slot_overlaps_scheduled_break(
+        db,
+        slot.doctor_id,
+        slot.date,
+        slot.start_time,
+        slot.end_time,
+    ):
+        raise SlotBlockedByBreakError()
 
     # Prevent duplicate booking for same doctor+date
     existing = await db.execute(
@@ -145,9 +193,11 @@ async def book_token(
     avg_time = await _get_avg_time(db, slot.doctor_id)
     token_data = _token_to_dict(token, avg_time)
 
-    # Sync to Redis and broadcast
-    await _sync_queue_to_redis(db, redis, slot.doctor_id, slot.date)
-    await _broadcast_update(redis, slot.doctor_id, slot.date, "token_booked", token_data)
+    # Sync to Redis and broadcast in parallel so WS subscribers (patient app) are not blocked on full snapshot rebuild.
+    await asyncio.gather(
+        _broadcast_update(redis, slot.doctor_id, slot.date, "token_booked", token_data),
+        _sync_queue_to_redis(db, redis, slot.doctor_id, slot.date),
+    )
 
     return token_data
 
@@ -183,6 +233,9 @@ async def add_walkin_token(
     if target_dp is None or target_dp.clinic_id != clinic_id:
         raise DoctorNotInClinicError()
 
+    if slot_id is None and await _doctor_has_scheduled_breaks(db, doctor_id, token_date):
+        raise WalkInSlotRequiredOnBreakDayError()
+
     slot: Slot | None = None
     if slot_id is not None:
         sres = await db.execute(
@@ -201,6 +254,14 @@ async def add_walkin_token(
             raise SlotNotFoundError()
         if slot.booked_count >= slot.max_patients:
             raise SlotFullError()
+        if await _slot_overlaps_scheduled_break(
+            db,
+            slot.doctor_id,
+            slot.date,
+            slot.start_time,
+            slot.end_time,
+        ):
+            raise SlotBlockedByBreakError()
 
     token_number = await _next_token_number(redis, doctor_id, token_date)
     if slot is not None:
@@ -226,8 +287,10 @@ async def add_walkin_token(
     avg_time = await _get_avg_time(db, doctor_id)
     token_data = _token_to_dict(token, avg_time)
 
-    await _sync_queue_to_redis(db, redis, doctor_id, token_date)
-    await _broadcast_update(redis, doctor_id, token_date, "walkin_added", token_data)
+    await asyncio.gather(
+        _broadcast_update(redis, doctor_id, token_date, "walkin_added", token_data),
+        _sync_queue_to_redis(db, redis, doctor_id, token_date),
+    )
 
     return token_data
 
@@ -283,8 +346,10 @@ async def update_token_status(
     avg_time = await _get_avg_time(db, token.doctor_id)
     token_data = _token_to_dict(token, avg_time)
 
-    await _sync_queue_to_redis(db, redis, token.doctor_id, token.date)
-    await _broadcast_update(redis, token.doctor_id, token.date, "status_changed", token_data)
+    await asyncio.gather(
+        _broadcast_update(redis, token.doctor_id, token.date, "status_changed", token_data),
+        _sync_queue_to_redis(db, redis, token.doctor_id, token.date),
+    )
 
     return token_data
 
@@ -314,8 +379,10 @@ async def cancel_token(
 
     avg_time = await _get_avg_time(db, token.doctor_id)
     token_data = _token_to_dict(token, avg_time)
-    await _sync_queue_to_redis(db, redis, token.doctor_id, token.date)
-    await _broadcast_update(redis, token.doctor_id, token.date, "token_cancelled", token_data)
+    await asyncio.gather(
+        _broadcast_update(redis, token.doctor_id, token.date, "token_cancelled", token_data),
+        _sync_queue_to_redis(db, redis, token.doctor_id, token.date),
+    )
     return token_data
 
 
@@ -338,7 +405,7 @@ async def shift_token_to_next_available_slot(
     if token.slot is None:
         raise NextAvailableSlotNotFoundError()
 
-    next_slot_res = await db.execute(
+    cand_res = await db.execute(
         select(Slot)
         .where(
             and_(
@@ -347,13 +414,24 @@ async def shift_token_to_next_available_slot(
                 Slot.date == token.date,
                 Slot.is_active == True,
                 Slot.start_time > token.slot.start_time,
-                Slot.booked_count < Slot.max_patients,
             )
         )
         .order_by(Slot.start_time.asc())
-        .limit(1)
     )
-    next_slot = next_slot_res.scalar_one_or_none()
+    next_slot: Slot | None = None
+    for cand in cand_res.scalars().all():
+        if (cand.booked_count or 0) >= (cand.max_patients or 0):
+            continue
+        if await _slot_overlaps_scheduled_break(
+            db,
+            cand.doctor_id,
+            cand.date,
+            cand.start_time,
+            cand.end_time,
+        ):
+            continue
+        next_slot = cand
+        break
     if next_slot is None:
         raise NextAvailableSlotNotFoundError()
 
@@ -371,8 +449,10 @@ async def shift_token_to_next_available_slot(
     token_data["previous_slot_id"] = str(current_slot.id) if current_slot.id else None
     token_data["slot_start_time"] = token.slot.start_time.strftime("%H:%M") if token.slot and token.slot.start_time else None
     token_data["slot_end_time"] = token.slot.end_time.strftime("%H:%M") if token.slot and token.slot.end_time else None
-    await _sync_queue_to_redis(db, redis, token.doctor_id, token.date)
-    await _broadcast_update(redis, token.doctor_id, token.date, "token_shifted", token_data)
+    await asyncio.gather(
+        _broadcast_update(redis, token.doctor_id, token.date, "token_shifted", token_data),
+        _sync_queue_to_redis(db, redis, token.doctor_id, token.date),
+    )
     return token_data
 
 

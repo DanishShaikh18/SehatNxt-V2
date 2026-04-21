@@ -11,6 +11,7 @@ Night otherwise.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 from uuid import UUID
@@ -24,6 +25,7 @@ from app.core.exceptions import (
     SlotNotFoundError,
 )
 from app.core.ist_timezone import IST, now_ist
+from app.models.scheduled_break import DoctorScheduledBreak
 from app.models.slot import Slot
 from app.models.user import User, UserRole
 from app.schemas.slot import SlotGenerateRequest
@@ -61,6 +63,32 @@ def _time_period_for_start(t: time) -> str:
 
 def _empty_period_groups() -> dict[str, list]:
     return {p: [] for p in PERIOD_ORDER}
+
+
+def _interval_overlaps(a0: time, a1: time, b0: time, b1: time) -> bool:
+    """True if half-open intervals [a0,a1) and [b0,b1) overlap (wall-clock same day)."""
+    return a0 < b1 and a1 > b0
+
+
+async def _scheduled_break_intervals_by_clinic(
+    db: AsyncSession,
+    doctor_id: UUID,
+    target_date: date,
+) -> dict[UUID, list[tuple[time, time]]]:
+    res = await db.execute(
+        select(
+            DoctorScheduledBreak.clinic_id,
+            DoctorScheduledBreak.start_time,
+            DoctorScheduledBreak.end_time,
+        ).where(
+            DoctorScheduledBreak.doctor_id == doctor_id,
+            DoctorScheduledBreak.break_date == target_date,
+        )
+    )
+    by_clinic: dict[UUID, list[tuple[time, time]]] = defaultdict(list)
+    for clinic_id, st, en in res.all():
+        by_clinic[clinic_id].append((st, en))
+    return by_clinic
 
 
 def _group_slot_dicts(flat: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -271,8 +299,33 @@ async def get_available_slots(
     )
     slots = result.scalars().all()
     slots = _filter_slots_by_ist_availability(list(slots), target_date)
-    flat = [_slot_to_dict(s) for s in slots]
-    return _group_slot_dicts(flat)
+    by_clinic = await _scheduled_break_intervals_by_clinic(db, doctor_id, target_date)
+    # Doctor-wide union: same wall-clock break must hide/block slots even if break row clinic_id != slot.clinic_id.
+    combined_ranges: list[tuple[time, time]] = []
+    for ranges in by_clinic.values():
+        combined_ranges.extend(ranges)
+    flat: list[dict[str, Any]] = []
+    for s in slots:
+        d = _slot_to_dict(s)
+        during = any(
+            _interval_overlaps(s.start_time, s.end_time, b0, b1) for b0, b1 in combined_ranges
+        )
+        d["during_scheduled_break"] = during
+        if during:
+            d["available"] = 0
+        flat.append(d)
+    grouped = _group_slot_dicts(flat)
+    # Public/mobile clients: union of break windows (HH:MM) so apps can hide slots even if a proxy strips flags.
+    break_windows: list[dict[str, str]] = []
+    for b0, b1 in combined_ranges:
+        break_windows.append(
+            {
+                "start_time": b0.strftime("%H:%M"),
+                "end_time": b1.strftime("%H:%M"),
+            }
+        )
+    grouped["break_windows"] = break_windows
+    return grouped
 
 
 async def delete_slot(db: AsyncSession, doctor: User, slot_id: UUID) -> dict[str, Any]:

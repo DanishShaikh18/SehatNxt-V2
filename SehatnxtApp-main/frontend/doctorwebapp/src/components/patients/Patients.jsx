@@ -3,13 +3,27 @@ import { ClipboardList, Loader2, Search, UserRound } from 'lucide-react';
 import { toast } from 'sonner';
 import { getAccessToken } from '@/services/api';
 import { fetchUserProfile } from '@/services/userProfile';
-import { applyProfileToSession } from '@/lib/approvalPipeline';
+import { applyProfileToSession, LS } from '@/lib/approvalPipeline';
 import { getApiErrorDetail } from '@/lib/apiError';
+import { readPageNavCache, writePageNavCache, pageNavKeys } from '@/lib/pageNavCache';
 import { fetchClinicConsultationsHistory, fetchConsultationMeHistory } from '@/services/clinicApi';
 
+function readPatientsNavBootRows() {
+  if (!getAccessToken()) return null;
+  try {
+    const role = localStorage.getItem(LS.user_role);
+    const cid = localStorage.getItem(LS.clinic_id);
+    const snap = readPageNavCache(pageNavKeys.patients(role, cid));
+    return Array.isArray(snap?.rows) ? snap.rows : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function Patients() {
-  const [rows, setRows] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const bootRows = useMemo(() => readPatientsNavBootRows(), []);
+  const [rows, setRows] = useState(() => bootRows ?? []);
+  const [loading, setLoading] = useState(() => bootRows == null);
   const [profile, setProfile] = useState(null);
   const [localSearch, setLocalSearch] = useState('');
   const [loadError, setLoadError] = useState(false);
@@ -31,30 +45,50 @@ export default function Patients() {
     return () => clearInterval(interval);
   }, [poll]);
 
-  const loadHistory = useCallback(async () => {
-    if (!getAccessToken() || !profile) return;
-    const role = (profile.role || '').toLowerCase();
-    const cid = profile.clinic_id;
-    setLoading(true);
-    setLoadError(false);
-    try {
-      let data;
-      if ((role === 'receptionist' || role === 'owner') && cid != null) {
-        data = await fetchClinicConsultationsHistory(cid);
-      } else if (role === 'doctor') {
-        data = await fetchConsultationMeHistory();
-      } else {
-        data = [];
+  const loadHistory = useCallback(
+    async (mode = 'foreground') => {
+      if (!getAccessToken() || !profile) return;
+      const role = (profile.role || '').toLowerCase();
+      const cid = profile.clinic_id;
+      const key = pageNavKeys.patients(profile.role, cid);
+      const background = mode === 'background';
+      if (!background) {
+        const snap = readPageNavCache(key);
+        if (snap && Array.isArray(snap.rows)) {
+          setRows(snap.rows);
+          setLoading(false);
+          void loadHistory('background');
+          return;
+        }
       }
-      setRows(Array.isArray(data) ? data : []);
-    } catch (err) {
-      setRows([]);
-      setLoadError(true);
-      toast.error(getApiErrorDetail(err, 'Could not load visit history'));
-    } finally {
-      setLoading(false);
-    }
-  }, [profile]);
+      if (!background) {
+        setLoading(true);
+        setLoadError(false);
+      }
+      try {
+        let data;
+        if ((role === 'receptionist' || role === 'owner') && cid != null) {
+          data = await fetchClinicConsultationsHistory(cid);
+        } else if (role === 'doctor') {
+          data = await fetchConsultationMeHistory();
+        } else {
+          data = [];
+        }
+        const next = Array.isArray(data) ? data : [];
+        setRows(next);
+        writePageNavCache(key, { rows: next });
+      } catch (err) {
+        if (!background) {
+          setRows([]);
+          setLoadError(true);
+          toast.error(getApiErrorDetail(err, 'Could not load visit history'));
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [profile],
+  );
 
   useEffect(() => {
     if (!getAccessToken()) {

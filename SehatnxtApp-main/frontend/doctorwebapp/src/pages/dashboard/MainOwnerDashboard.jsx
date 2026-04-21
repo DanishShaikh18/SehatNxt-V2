@@ -15,13 +15,13 @@ import { getAccessToken } from '@/services/api';
 import { fetchProfileAndResolveClinic, resolveClinicId } from '@/services/userProfile';
 import { applyProfileToSession } from '@/lib/approvalPipeline';
 import { getApiErrorDetail, isBenignDashboardDataError, isConnectionFailure } from '@/lib/apiError';
+import { fetchClinicMembers, fetchClinicStats, setClinicMemberActive } from '@/services/clinicApi';
+import { todayIsoLocal } from '@/lib/queueMetrics';
 import {
-  fetchClinicMembers,
-  fetchClinicStats,
-  fetchDoctorQueueForDate,
-  setClinicMemberActive,
-} from '@/services/clinicApi';
-import { aggregateQueueTokens, todayIsoLocal } from '@/lib/queueMetrics';
+  readMainOwnerDashboardNavCache,
+  writeMainOwnerDashboardNavCache,
+  invalidateMainOwnerDashboardNavCache,
+} from '@/lib/dashboardNavCache';
 import StaffRequestsPanel from './StaffRequestsPanel';
 
 function MetricCard({ label, value, icon, iconBg, valueClassName = 'text-3xl font-bold tracking-tight text-slate-900' }) {
@@ -171,22 +171,29 @@ const DASHBOARD_TOAST_ID = 'main-owner-dashboard-fetch';
 const STATS_POLL_MS = 45_000;
 
 export default function MainOwnerDashboard() {
+  const boot = useMemo(() => readMainOwnerDashboardNavCache(), []);
   const [tab, setTab] = useState('overview');
-  const [clinicId, setClinicId] = useState(null);
-  const [doctors, setDoctors] = useState([]);
-  const [receptionists, setReceptionists] = useState([]);
-  const [queueStats, setQueueStats] = useState({ totalPatients: 0, completed: 0, avgMin: null });
+  const [clinicId, setClinicId] = useState(boot?.clinicId ?? null);
+  const [doctors, setDoctors] = useState(boot?.doctors ?? []);
+  const [receptionists, setReceptionists] = useState(boot?.receptionists ?? []);
+  const [queueStats, setQueueStats] = useState(
+    boot?.queueStats ?? { totalPatients: 0, completed: 0, avgMin: null },
+  );
   const [loadError, setLoadError] = useState(null);
   const [approvingId, setApprovingId] = useState(null);
-  /** First full load: show full-page skeleton only when we have no data yet. */
-  const [initialLoading, setInitialLoading] = useState(true);
+  /** Full-page skeleton only when there is no fresh dashboard nav cache (memory or sessionStorage). */
+  const [initialLoading, setInitialLoading] = useState(!boot);
   /** Background refresh (30s poll / session) — subtle header indicator, never clear the grid. */
   const [refreshing, setRefreshing] = useState(false);
 
-  const hasSuccessfulFetchRef = useRef(false);
+  const hasSuccessfulFetchRef = useRef(!!boot);
+  /** When set, skip repeated `fetchProfileAndResolveClinic` on poll/refresh (invalidate on session). */
+  const cachedClinicIdRef = useRef(boot?.clinicId ?? null);
 
   const refresh = useCallback(async () => {
     if (!getAccessToken()) {
+      invalidateMainOwnerDashboardNavCache();
+      cachedClinicIdRef.current = null;
       setInitialLoading(false);
       setRefreshing(false);
       return;
@@ -198,15 +205,27 @@ export default function MainOwnerDashboard() {
 
     setLoadError(null);
     try {
-      const { profile: p, clinicId: cidFromApi } = await fetchProfileAndResolveClinic();
-      const cid = cidFromApi ?? resolveClinicId(p);
-      applyProfileToSession(p);
+      let cid = cachedClinicIdRef.current;
+      if (cid == null) {
+        const { profile: p, clinicId: cidFromApi } = await fetchProfileAndResolveClinic();
+        cid = cidFromApi ?? resolveClinicId(p);
+        applyProfileToSession(p);
+        if (cid != null) {
+          cachedClinicIdRef.current = cid;
+        }
+      }
       setClinicId(cid);
       if (cid == null) {
         setDoctors([]);
         setReceptionists([]);
         setQueueStats({ totalPatients: 0, completed: 0, avgMin: null });
         hasSuccessfulFetchRef.current = true;
+        writeMainOwnerDashboardNavCache({
+          clinicId: null,
+          doctors: [],
+          receptionists: [],
+          queueStats: { totalPatients: 0, completed: 0, avgMin: null },
+        });
         return;
       }
 
@@ -220,24 +239,29 @@ export default function MainOwnerDashboard() {
       setDoctors(docList);
       setReceptionists(recList);
 
-      const doctorIds = docList.map((d) => d.id).filter(Boolean);
-      const queueLists = await Promise.all(
-        doctorIds.map((id) => fetchDoctorQueueForDate(id, day).catch(() => []))
-      );
-      const flat = queueLists.flat();
-      const agg = aggregateQueueTokens(flat);
+      const queueTotal =
+        typeof clinicStats.total === 'number' && !Number.isNaN(clinicStats.total)
+          ? clinicStats.total
+          : 0;
       const apptToday =
         typeof clinicStats.appointments_today === 'number' && !Number.isNaN(clinicStats.appointments_today)
           ? clinicStats.appointments_today
-          : agg.totalPatients;
+          : queueTotal;
       const completedConsult =
         typeof clinicStats.completed === 'number' && !Number.isNaN(clinicStats.completed)
           ? clinicStats.completed
-          : agg.completed;
-      setQueueStats({
+          : 0;
+      const nextStats = {
         totalPatients: apptToday,
         completed: completedConsult,
-        avgMin: agg.avgMin,
+        avgMin: null,
+      };
+      setQueueStats(nextStats);
+      writeMainOwnerDashboardNavCache({
+        clinicId: cid,
+        doctors: docList,
+        receptionists: recList,
+        queueStats: nextStats,
       });
       hasSuccessfulFetchRef.current = true;
     } catch (e) {
@@ -269,6 +293,8 @@ export default function MainOwnerDashboard() {
 
   useEffect(() => {
     const onSession = () => {
+      invalidateMainOwnerDashboardNavCache();
+      cachedClinicIdRef.current = null;
       if (getAccessToken()) void refresh();
     };
     window.addEventListener('sehatnxt-session', onSession);

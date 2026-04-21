@@ -203,6 +203,34 @@ class SlotTimePassedError(AppException):
         )
 
 
+class InvalidScheduledBreakError(AppException):
+    def __init__(self, detail: str | None = None):
+        super().__init__(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            message=detail or "Break must align to consecutive doctor slots for that day.",
+            error_code="INVALID_SCHEDULED_BREAK",
+            detail=detail,
+        )
+
+
+class SlotBlockedByBreakError(AppException):
+    def __init__(self):
+        super().__init__(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            message="This slot is in a scheduled break and cannot be booked.",
+            error_code="SLOT_BLOCKED_BY_BREAK",
+        )
+
+
+class WalkInSlotRequiredOnBreakDayError(AppException):
+    def __init__(self):
+        super().__init__(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            message="This day has scheduled breaks. Select a time slot for the walk-in.",
+            error_code="WALKIN_SLOT_REQUIRED_ON_BREAK_DAY",
+        )
+
+
 # ──────────────────── Queue / Token ────────────────────
 
 class QueueTokenNotFoundError(AppException):

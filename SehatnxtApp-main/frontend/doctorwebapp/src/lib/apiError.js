@@ -7,6 +7,15 @@ export function getApiErrorDetail(err, fallback = 'Request failed') {
   if (typeof err === 'string') return err;
 
   const code = err.code;
+  if (code === 'WALKIN_SLOT_REQUIRED_ON_BREAK_DAY') {
+    return (
+      err.detail ||
+      'This day has scheduled breaks. Pick a time slot for the walk-in (queue assign screen).'
+    );
+  }
+  if (code === 'SLOT_BLOCKED_BY_BREAK') {
+    return err.detail || 'That time is in a scheduled break and cannot be booked.';
+  }
   const msg = typeof err.message === 'string' ? err.message : '';
   // Axios timeout / proxy ECONNRESET — show actionable text instead of raw "timeout of 30000ms exceeded"
   if (code === 'ECONNABORTED' || /timeout of \d+ms exceeded/i.test(msg)) {

@@ -112,6 +112,27 @@ export function normalizeUserProfile(raw) {
   };
 }
 
+const CLINIC_ID_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Best-effort clinic id from session storage (same rules as `resolveClinicId` fallback).
+ * Lets queue-style screens start fetching before `/auth/me` returns.
+ */
+export function readPersistedClinicIdFromStorage() {
+  try {
+    const s = typeof localStorage !== 'undefined' ? localStorage.getItem(LS.clinic_id) : null;
+    if (s == null || s === '') return null;
+    const t = String(s).trim();
+    const n = Number(t);
+    if (Number.isFinite(n) && n > 0) return n;
+    if (CLINIC_ID_UUID_RE.test(t)) return t;
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
 /**
  * Resolve clinic id for dashboards: API payload, nested profiles, then session storage
  * (set after create-clinic) when GET /auth/me omits clinic_id.
@@ -126,27 +147,15 @@ export function resolveClinicId(profile) {
     raw.doctor_profile?.clinic_id,
     raw.receptionist_profile?.clinic_id,
   ];
-  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   for (const c of candidates) {
     if (c != null && c !== '') {
       const t = String(c).trim();
       const n = Number(t);
       if (Number.isFinite(n) && n > 0) return n;
-      if (uuidRe.test(t)) return t;
+      if (CLINIC_ID_UUID_RE.test(t)) return t;
     }
   }
-  try {
-    const s = typeof localStorage !== 'undefined' ? localStorage.getItem(LS.clinic_id) : null;
-    if (s != null && s !== '') {
-      const t = String(s).trim();
-      const n = Number(t);
-      if (Number.isFinite(n) && n > 0) return n;
-      if (uuidRe.test(t)) return t;
-    }
-  } catch {
-    /* ignore */
-  }
-  return null;
+  return readPersistedClinicIdFromStorage();
 }
 
 export async function fetchUserProfile() {

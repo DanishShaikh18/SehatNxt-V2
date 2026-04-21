@@ -11,11 +11,13 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getAccessToken } from '@/services/api';
-import { fetchUserProfile } from '@/services/userProfile';
+import { fetchUserProfile, resolveClinicId, readPersistedClinicIdFromStorage } from '@/services/userProfile';
 import { applyProfileToSession } from '@/lib/approvalPipeline';
+import { mergePageNavCache, readPageNavCache, pageNavKeys } from '@/lib/pageNavCache';
 import { fetchBookableDoctors, fetchClinicMembers, postWalkIn } from '@/services/clinicApi';
 import { todayLocalYyyyMmDd, isUuidString } from '@/lib/dateLocal';
 import { getApiErrorDetail } from '@/lib/apiError';
+import { slotHasServerBreakFlag } from '@/lib/slotScheduledBreaks';
 import { useUserRole } from '@/context/UserRoleContext';
 import QueueSlotBoard from '@/components/queue/QueueSlotBoard';
 
@@ -122,17 +124,18 @@ function SuccessScreen() {
 export default function AssignPatient() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const { isClinicOwner } = useUserRole();
+  const { isClinicOwner, isOwner, isReceptionist, role: roleFromCtx } = useUserRole();
 
   const [me, setMe] = useState(null);
-  const clinicId = useMemo(
-    () =>
-      me?.clinic_id ??
-      me?.raw?.doctor_profile?.clinic_id ??
-      me?.raw?.receptionist_profile?.clinic_id ??
-      null,
-    [me],
-  );
+  /** Same stable id + session fallback as Queue Management so nav cache hits on return visits. */
+  const clinicId = useMemo(() => {
+    const fromProfile = me != null ? resolveClinicId(me) : null;
+    const fromSession = readPersistedClinicIdFromStorage();
+    const raw = fromProfile ?? fromSession;
+    return raw != null && raw !== '' ? String(raw) : null;
+  }, [me]);
+
+  const doctorListNavKey = clinicId ? pageNavKeys.queueClinicDoctorLists(clinicId) : null;
 
   useEffect(() => {
     if (!getAccessToken()) return;
@@ -146,27 +149,69 @@ export default function AssignPatient() {
 
   const presetDoctorId = searchParams.get('doctorId') ?? '';
   const [doctorOptions, setDoctorOptions] = useState([]);
+  /** Block UI only when we have no roster to show yet (cached list skips this). */
   const [doctorsLoading, setDoctorsLoading] = useState(false);
   const [selectedDoctorId, setSelectedDoctorId] = useState(
     isUuidString(presetDoctorId) ? presetDoctorId : '',
   );
 
+  const applyPresetOrDefault = useCallback((list) => {
+    if (!list?.length) return;
+    if (isUuidString(presetDoctorId) && list.some((d) => d.id === presetDoctorId)) {
+      setSelectedDoctorId(presetDoctorId);
+    } else if (list[0]) {
+      setSelectedDoctorId(list[0].id);
+    }
+  }, [presetDoctorId]);
+
   useEffect(() => {
-    if (!clinicId || !getAccessToken() || !me) return;
+    if (!getAccessToken() || !clinicId || !doctorListNavKey) return;
 
-    const ownerFromProfile = !!(
-      me?.is_owner ??
-      me?.raw?.doctor_profile?.is_clinic_owner ??
-      isClinicOwner
+    const roleLower = ((me?.role || roleFromCtx || '') + '').toLowerCase();
+    const ownerEffective = Boolean(
+      isOwner ||
+        isClinicOwner ||
+        me?.is_owner ||
+        me?.raw?.doctor_profile?.is_clinic_owner,
     );
-    const role = (me.role || '').toLowerCase();
+    const staffDoctorOnly = roleLower === 'doctor' && !ownerEffective;
 
-    setDoctorsLoading(true);
+    if (staffDoctorOnly && !me?.id) {
+      setDoctorsLoading(false);
+      return;
+    }
+
+    const snap = readPageNavCache(doctorListNavKey);
+    let cachedList = null;
+    if (ownerEffective && snap?.apiMembers?.doctors?.length) {
+      cachedList = snap.apiMembers.doctors.map((d) => ({
+        id: String(d.id),
+        name: d.name,
+        spec: d.role || d.specialization || 'Doctor',
+      }));
+    } else if (
+      (isReceptionist || roleLower === 'receptionist') &&
+      Array.isArray(snap?.bookableDoctors) &&
+      snap.bookableDoctors.length
+    ) {
+      cachedList = snap.bookableDoctors.map((d) => ({
+        id: String(d.id),
+        name: d.full_name || d.name,
+        spec: d.specialization || 'Doctor',
+      }));
+    }
+
+    if (cachedList?.length) {
+      setDoctorOptions(cachedList);
+      applyPresetOrDefault(cachedList);
+    }
+    setDoctorsLoading(!cachedList?.length);
+
     const load = async () => {
       try {
         let list = [];
 
-        if (role === 'doctor' && !ownerFromProfile && me.id) {
+        if (staffDoctorOnly && me?.id) {
           list = [
             {
               id: String(me.id),
@@ -183,8 +228,8 @@ export default function AssignPatient() {
           return;
         }
 
-        if (ownerFromProfile && clinicId) {
-          const data = await fetchClinicMembers(clinicId, 'doctor');
+        if (ownerEffective && clinicId) {
+          const data = await fetchClinicMembers(clinicId);
           const raw = Array.isArray(data?.doctors) ? data.doctors : [];
           list = raw.map((d) => ({
             id: String(d.id),
@@ -192,15 +237,12 @@ export default function AssignPatient() {
             spec: d.role || d.specialization || 'Doctor',
           }));
           setDoctorOptions(list);
-          if (isUuidString(presetDoctorId) && list.some((d) => d.id === presetDoctorId)) {
-            setSelectedDoctorId(presetDoctorId);
-          } else if (list[0]) {
-            setSelectedDoctorId(list[0].id);
-          }
+          mergePageNavCache(doctorListNavKey, { apiMembers: data });
+          applyPresetOrDefault(list);
           return;
         }
 
-        if (role === 'receptionist' && clinicId) {
+        if ((isReceptionist || roleLower === 'receptionist') && clinicId) {
           const data = await fetchBookableDoctors(clinicId);
           const raw = Array.isArray(data) ? data : [];
           list = raw.map((d) => ({
@@ -209,25 +251,32 @@ export default function AssignPatient() {
             spec: d.specialization || 'Doctor',
           }));
           setDoctorOptions(list);
-          if (isUuidString(presetDoctorId) && list.some((d) => d.id === presetDoctorId)) {
-            setSelectedDoctorId(presetDoctorId);
-          } else if (list[0]) {
-            setSelectedDoctorId(list[0].id);
-          }
+          mergePageNavCache(doctorListNavKey, { bookableDoctors: raw });
+          applyPresetOrDefault(list);
           return;
         }
 
         setDoctorOptions([]);
       } catch (err) {
-        toast.error(getApiErrorDetail(err, 'Could not load doctors'));
+        if (!cachedList?.length) {
+          toast.error(getApiErrorDetail(err, 'Could not load doctors'));
+        }
       } finally {
         setDoctorsLoading(false);
       }
     };
 
     void load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- load when clinic + profile ready
-  }, [clinicId, me, presetDoctorId, isClinicOwner]);
+  }, [
+    clinicId,
+    doctorListNavKey,
+    me,
+    isClinicOwner,
+    isOwner,
+    isReceptionist,
+    roleFromCtx,
+    applyPresetOrDefault,
+  ]);
 
   const selectedDoctor = useMemo(
     () => doctorOptions.find((d) => d.id === selectedDoctorId) ?? null,
@@ -309,6 +358,10 @@ export default function AssignPatient() {
     if (!payload) return;
     if (payload.type === 'walkin' && payload.slot) {
       const s = payload.slot;
+      if (slotHasServerBreakFlag(s)) {
+        toast.error('That time is in a scheduled break. Pick another slot.');
+        return;
+      }
       setSelectedSlotId(s.id ?? null);
       setSelectedSlotTime(s.start_time ?? s.slot_start_time ?? null);
       const d = Number(s.slot_duration);
@@ -351,10 +404,12 @@ export default function AssignPatient() {
             <select
               value={selectedDoctorId}
               onChange={(e) => setSelectedDoctorId(e.target.value)}
-              disabled={doctorsLoading}
+              disabled={doctorsLoading && doctorOptions.length === 0}
               className="min-w-[240px] appearance-none rounded-2xl border border-slate-200 bg-slate-50 py-2.5 pl-4 pr-10 text-sm font-semibold text-slate-900 outline-none transition focus:border-blue-300 focus:ring-2 focus:ring-blue-100 disabled:opacity-60"
             >
-              <option value="">{doctorsLoading ? 'Loading…' : 'Select doctor…'}</option>
+              <option value="">
+                {doctorsLoading && doctorOptions.length === 0 ? 'Loading…' : 'Select doctor…'}
+              </option>
               {doctorOptions.map((d) => (
                 <option key={d.id} value={d.id}>
                   {d.name} — {d.spec}
@@ -497,6 +552,7 @@ export default function AssignPatient() {
                 queueDate={selectedDate}
                 selectedSlotId={selectedSlotId}
                 onPickAvailable={handleSlotPick}
+                clinicId={clinicId}
               />
             ) : (
               <div className="flex min-h-[200px] items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50">

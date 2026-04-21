@@ -9,7 +9,7 @@ const API_ROOT =
   typeof process.env.EXPO_PUBLIC_API_URL === 'string' &&
   process.env.EXPO_PUBLIC_API_URL.trim() !== ''
     ? process.env.EXPO_PUBLIC_API_URL.trim().replace(/\/$/, '')
-    : 'https://api.sehatnxt.com';
+    : 'https://sehat-nxt-backend-7vqsn.ondigitalocean.app';
 
 const API_BASE_URL = `${API_ROOT}/api/v1`;
 
@@ -150,7 +150,14 @@ export function getApiErrorDetail(error: unknown): string {
     if (typeof data === 'string' && data.trim()) return data.trim().slice(0, 500);
     if (data && typeof data === 'object' && !Array.isArray(data)) {
       const o = data as Record<string, unknown>;
-      const errObj = o.error as { detail?: string; message?: string } | undefined;
+      const errObj = o.error as { code?: string; detail?: string; message?: string } | undefined;
+      const errCode = typeof errObj?.code === 'string' ? errObj.code : null;
+      if (errCode === 'SLOT_BLOCKED_BY_BREAK') {
+        return (
+          (typeof errObj?.detail === 'string' && errObj.detail.trim() && errObj.detail) ||
+          'This time is in a scheduled break. Go back and pick another slot.'
+        );
+      }
       const nestedDetail =
         errObj?.detail != null && String(errObj.detail).trim() ? String(errObj.detail).trim() : null;
       const detailStr =

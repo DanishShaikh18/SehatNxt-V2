@@ -6,7 +6,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { bookQueueSlot } from '../services/booking';
+import { bookQueueSlot, PatientSlotNotBookableError } from '../services/booking';
 import apiService, { getApiErrorDetail } from '../services/api';
 import { supabase } from '../services/supabase';
 
@@ -57,6 +57,10 @@ const PaymentScreen = ({ route, navigation }: any) => {
             Alert.alert('Missing slot', 'No slot was selected. Go back and pick a time.');
             return;
         }
+        if (!doctorId || !date) {
+            Alert.alert('Missing details', 'Go back, select the date again, then choose a time slot.');
+            return;
+        }
         setIsProcessing(true);
         try {
             const ok = await ensureFastApiJwt();
@@ -67,7 +71,7 @@ const PaymentScreen = ({ route, navigation }: any) => {
                 );
                 return;
             }
-            const token = await bookQueueSlot(slotId);
+            const token = await bookQueueSlot(slotId, { doctorId, queueDate: date });
             navigation.replace('BookingSuccess', {
                 appointmentId: String(token.id),
                 tokenNumber: String(token.token_number),
@@ -80,6 +84,13 @@ const PaymentScreen = ({ route, navigation }: any) => {
                 queueDate: date,
             });
         } catch (e: unknown) {
+            if (
+                e instanceof PatientSlotNotBookableError ||
+                (e instanceof Error && e.name === 'PatientSlotNotBookableError')
+            ) {
+                Alert.alert('Time not available', e.message);
+                return;
+            }
             const ax = e as {
                 response?: {
                     status?: number;
@@ -92,6 +103,11 @@ const PaymentScreen = ({ route, navigation }: any) => {
                 Alert.alert(
                     'Slot unavailable',
                     'Oops! This slot was just taken. Please pick another one.'
+                );
+            } else if (status === 400 && code === 'SLOT_BLOCKED_BY_BREAK') {
+                Alert.alert(
+                    'Break time',
+                    'That slot is in the doctor’s scheduled break. Go back and choose another time.'
                 );
             } else {
                 Alert.alert('Booking failed', getApiErrorDetail(e));

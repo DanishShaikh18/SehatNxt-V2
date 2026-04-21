@@ -10,6 +10,7 @@ import { fetchUserProfile } from '@/services/userProfile';
 import { fetchClinicById, patchClinic, leaveClinic } from '@/services/clinicApi';
 import { getApiErrorDetail } from '@/lib/apiError';
 import { applyProfileToSession } from '@/lib/approvalPipeline';
+import { mergePageNavCache, readPageNavCache, pageNavKeys } from '@/lib/pageNavCache';
 import { cn } from '@/lib/utils';
 
 const SETTINGS_KEY = 'sehatnxt_ui_settings_v1';
@@ -39,19 +40,23 @@ export default function Settings() {
   const navigate = useNavigate();
   const { isOwner, isDoctor } = useUserRole();
   const saved = loadSettings();
+  const boot = useMemo(() => readPageNavCache(pageNavKeys.settings()), []);
 
   const [activeTab, setActiveTab] = useState('notifications');
-  const [profile, setProfile] = useState(null);
+  const [profile, setProfile] = useState(() => boot?.profile ?? null);
   const [clinicLoading, setClinicLoading] = useState(false);
-  const [clinicDetail, setClinicDetail] = useState(null);
-  const [hospital, setHospital] = useState({
-    name: '',
-    address: '',
-    phone: '',
-    city: '',
-    state: '',
-    pincode: '',
-  });
+  const [clinicDetail, setClinicDetail] = useState(() => boot?.clinicDetail ?? null);
+  const [hospital, setHospital] = useState(
+    () =>
+      boot?.hospital ?? {
+        name: '',
+        address: '',
+        phone: '',
+        city: '',
+        state: '',
+        pincode: '',
+      },
+  );
   const [savingClinic, setSavingClinic] = useState(false);
 
   const [notifications, setNotifications] = useState({
@@ -66,18 +71,30 @@ export default function Settings() {
     sessionTimeout: saved?.sessionTimeout ?? true,
   });
 
-  const loadProfile = useCallback(async () => {
+  const loadProfile = useCallback(async (mode = 'foreground') => {
+    const background = mode === 'background';
+    if (!background) {
+      const snap = readPageNavCache(pageNavKeys.settings());
+      if (snap?.profile) {
+        setProfile(snap.profile);
+        if (snap.clinicDetail != null) setClinicDetail(snap.clinicDetail);
+        if (snap.hospital) setHospital(snap.hospital);
+        void loadProfile('background');
+        return;
+      }
+    }
     try {
       const p = await fetchUserProfile();
       setProfile(p);
       applyProfileToSession(p);
+      mergePageNavCache(pageNavKeys.settings(), { profile: p });
     } catch {
       /* session */
     }
   }, []);
 
   useEffect(() => {
-    loadProfile();
+    void loadProfile();
   }, [loadProfile]);
 
   const clinicId = profile?.clinic_id ?? profile?.raw?.doctor_profile?.clinic_id ?? null;
@@ -106,20 +123,29 @@ export default function Settings() {
       return;
     }
     let cancelled = false;
+    const snap = readPageNavCache(pageNavKeys.settings());
+    const warm =
+      snap?.clinicDetail != null && String(snap.clinicDetail.id) === String(clinicId);
+    if (warm) {
+      setClinicDetail(snap.clinicDetail);
+      if (snap.hospital) setHospital(snap.hospital);
+    }
     (async () => {
-      setClinicLoading(true);
+      if (!warm) setClinicLoading(true);
       try {
         const c = await fetchClinicById(clinicId);
         if (cancelled) return;
         setClinicDetail(c);
-        setHospital({
+        const hosp = {
           name: c.name || '',
           address: c.address || '',
           phone: c.phone || '',
           city: c.city || '',
           state: c.state || '',
           pincode: c.pincode || '',
-        });
+        };
+        setHospital(hosp);
+        mergePageNavCache(pageNavKeys.settings(), { clinicDetail: c, hospital: hosp });
       } catch (err) {
         if (!cancelled) toast.error(getApiErrorDetail(err, 'Could not load clinic'));
       } finally {
@@ -137,7 +163,10 @@ export default function Settings() {
     (async () => {
       try {
         const c = await fetchClinicById(clinicId);
-        if (!cancelled) setClinicDetail(c);
+        if (!cancelled) {
+          setClinicDetail(c);
+          mergePageNavCache(pageNavKeys.settings(), { clinicDetail: c });
+        }
       } catch {
         /* path tab still works with ids */
       }
@@ -188,6 +217,16 @@ export default function Settings() {
       toast.success('Hospital details saved');
       const c = await fetchClinicById(clinicId);
       setClinicDetail(c);
+      const hosp = {
+        name: c.name || '',
+        address: c.address || '',
+        phone: c.phone || '',
+        city: c.city || '',
+        state: c.state || '',
+        pincode: c.pincode || '',
+      };
+      setHospital(hosp);
+      mergePageNavCache(pageNavKeys.settings(), { clinicDetail: c, hospital: hosp });
     } catch (err) {
       toast.error(getApiErrorDetail(err, 'Could not save hospital'));
     } finally {

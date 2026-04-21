@@ -14,7 +14,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { resolveBookAppointmentDoctorId } from '../navigation/bookingParams';
 import type { SlotInfo } from '../services/booking';
-import { getAvailableSlots } from '../services/booking';
+import { getAvailableSlots, isPatientBookableSlot } from '../services/booking';
 import { getApiErrorDetail } from '../services/api';
 
 const { width } = Dimensions.get('window');
@@ -90,7 +90,7 @@ const BookAppointmentScreen = ({ route }: any) => {
       setLoadingSlots(true);
       try {
         const list = await getAvailableSlots(doctorId, selectedDate);
-        const open = list.filter((s) => s.available > 0 && s.is_active);
+        const open = list.filter((s) => isPatientBookableSlot(s));
         if (!cancelled) {
           setSlots(open);
           setSelectedSlot(null);
@@ -254,8 +254,15 @@ const BookAppointmentScreen = ({ route }: any) => {
         <TouchableOpacity
           disabled={!selectedDate || !selectedSlot}
           style={[styles.confirmBtn, (!selectedDate || !selectedSlot) && { backgroundColor: '#CBD5E1' }]}
-          onPress={() =>
-            selectedSlot &&
+          onPress={() => {
+            if (!selectedSlot || !selectedDate || !doctorId) return;
+            if (!isPatientBookableSlot(selectedSlot)) {
+              Alert.alert(
+                'Not available',
+                'That time is in a scheduled break or is no longer open. Pick another slot.',
+              );
+              return;
+            }
             navigation.navigate('Payment', {
               doctorId,
               doctorName: doctorName || 'Doctor',
@@ -265,8 +272,8 @@ const BookAppointmentScreen = ({ route }: any) => {
               time: formatTime12(selectedSlot.start_time),
               slotId: selectedSlot.id,
               image: null,
-            })
-          }
+            });
+          }}
         >
           <Text style={styles.confirmBtnText}>Confirm and Pay</Text>
           <Ionicons name="arrow-forward" size={18} color="white" style={{ marginLeft: 8 }} />

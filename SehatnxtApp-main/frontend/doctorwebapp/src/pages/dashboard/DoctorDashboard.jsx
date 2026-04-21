@@ -13,6 +13,11 @@ import {
   deleteToken,
 } from '@/services/clinicApi';
 import { getApiErrorDetail } from '@/lib/apiError';
+import {
+  readDoctorDashboardNavCache,
+  writeDoctorDashboardNavCache,
+  invalidateDoctorDashboardNavCache,
+} from '@/lib/dashboardNavCache';
 
 function todayIso() {
   return new Date().toISOString().slice(0, 10);
@@ -37,23 +42,48 @@ function queueWsUrl(doctorId, dateStr) {
   return url;
 }
 
-/** Debounce WS bursts so we don't stack overlapping fetches. */
-const WS_REFRESH_DEBOUNCE_MS = 600;
+function cloneDoctorSnapshot(s) {
+  if (!s) return null;
+  return {
+    ...s,
+    current: s.current ? { ...s.current } : null,
+    next_in_line: s.next_in_line ? { ...s.next_in_line } : null,
+  };
+}
+
+/** Next "in line" card: first waiting/arrived token not in excludeIds. */
+function pickNextInLineFromTokens(ts, excludeIds) {
+  const ex = new Set((excludeIds || []).filter(Boolean).map(String));
+  const list = (Array.isArray(ts) ? ts : [])
+    .filter((t) => (t.status === 'waiting' || t.status === 'arrived') && t.id != null && !ex.has(String(t.id)))
+    .sort((a, b) => (a.token_number || 0) - (b.token_number || 0));
+  return list[0] ? { ...list[0] } : null;
+}
+
+/** Debounce WS bursts so we don't stack overlapping fetches (keep low for fast patient ↔ doctor sync). */
+const WS_REFRESH_DEBOUNCE_MS = 200;
 
 export default function DoctorDashboard() {
-  const [doctorId, setDoctorId] = useState(null);
-  const [snapshot, setSnapshot] = useState(null);
-  const [tokens, setTokens] = useState([]);
-  /** Full-page skeleton only on the very first load (never on background refresh). */
-  const [initialLoading, setInitialLoading] = useState(true);
+  const boot = useMemo(() => readDoctorDashboardNavCache(), []);
+  const [doctorId, setDoctorId] = useState(() => boot?.doctorId ?? null);
+  const [snapshot, setSnapshot] = useState(() => boot?.snapshot ?? null);
+  const [tokens, setTokens] = useState(() => boot?.tokens ?? []);
+  /** Full-page skeleton only when there is no fresh dashboard nav cache (memory or sessionStorage). */
+  const [initialLoading, setInitialLoading] = useState(() => !boot);
   /** Subtle indicator when re-fetching while dashboard data is already shown. */
   const [refreshing, setRefreshing] = useState(false);
 
-  const hasLoadedOnceRef = useRef(false);
+  const hasLoadedOnceRef = useRef(!!boot);
   const wsDebounceRef = useRef(null);
+  /** Resolved doctor id from profile — reused so WS/refresh skips extra profile round-trips. */
+  const resolvedDoctorIdRef = useRef(boot?.doctorId ?? null);
+  const lastSnapshotRef = useRef(boot?.snapshot ?? null);
 
   const loadToday = useCallback(async () => {
     if (!getAccessToken()) {
+      invalidateDoctorDashboardNavCache();
+      resolvedDoctorIdRef.current = null;
+      setDoctorId(null);
       hasLoadedOnceRef.current = true;
       setInitialLoading(false);
       setRefreshing(false);
@@ -68,23 +98,39 @@ export default function DoctorDashboard() {
     }
 
     try {
-      const p = await fetchUserProfile();
-      const uid = p.id;
+      let uid = resolvedDoctorIdRef.current;
+      let data;
       if (!uid) {
-        setSnapshot(null);
-        setTokens([]);
-        return;
+        const [p, todaySnap] = await Promise.all([fetchUserProfile(), fetchMyQueueToday()]);
+        uid = p?.id;
+        if (!uid) {
+          resolvedDoctorIdRef.current = null;
+          invalidateDoctorDashboardNavCache();
+          setDoctorId(null);
+          setSnapshot(null);
+          setTokens([]);
+          lastSnapshotRef.current = null;
+          return;
+        }
+        resolvedDoctorIdRef.current = uid;
+        setDoctorId(uid);
+        data = todaySnap;
+      } else {
+        data = await fetchMyQueueToday();
       }
-      setDoctorId(uid);
-      const data = await fetchMyQueueToday();
       if (data != null) {
+        lastSnapshotRef.current = data;
         setSnapshot(data);
       }
-      const day = data?.queue_date || todayIso();
+      const day = data?.queue_date || lastSnapshotRef.current?.queue_date || todayIso();
       const q = await fetchDoctorQueueForDate('me', day);
-      if (q != null) {
-        setTokens(Array.isArray(q) ? q : []);
-      }
+      const nextTokens = q != null && Array.isArray(q) ? q : [];
+      setTokens(nextTokens);
+      writeDoctorDashboardNavCache({
+        doctorId: uid,
+        snapshot: lastSnapshotRef.current,
+        tokens: nextTokens,
+      });
     } catch (err) {
       toast.error(getApiErrorDetail(err, 'Could not load queue'));
     } finally {
@@ -96,6 +142,16 @@ export default function DoctorDashboard() {
 
   useEffect(() => {
     loadToday();
+  }, [loadToday]);
+
+  useEffect(() => {
+    const onSession = () => {
+      invalidateDoctorDashboardNavCache();
+      resolvedDoctorIdRef.current = null;
+      if (getAccessToken()) void loadToday();
+    };
+    window.addEventListener('sehatnxt-session', onSession);
+    return () => window.removeEventListener('sehatnxt-session', onSession);
   }, [loadToday]);
 
   const queueDate = snapshot?.queue_date || todayIso();
@@ -110,7 +166,7 @@ export default function DoctorDashboard() {
         if (wsDebounceRef.current) clearTimeout(wsDebounceRef.current);
         wsDebounceRef.current = setTimeout(() => {
           wsDebounceRef.current = null;
-          loadToday();
+          void loadToday();
         }, WS_REFRESH_DEBOUNCE_MS);
       };
       ws.onerror = () => {};
@@ -138,11 +194,119 @@ export default function DoctorDashboard() {
     [tokens]
   );
 
+  const sameTokenId = (a, b) => String(a) === String(b);
+
   const runStatus = async (tokenId, status) => {
+    if (status === 'arrived') {
+      const prevTokens = tokens.map((t) => ({ ...t }));
+      const prevSnapshot = snapshot
+        ? {
+            ...snapshot,
+            current: snapshot.current ? { ...snapshot.current } : snapshot.current,
+            next_in_line: snapshot.next_in_line ? { ...snapshot.next_in_line } : snapshot.next_in_line,
+          }
+        : null;
+      setTokens((ts) =>
+        ts.map((t) => (sameTokenId(t.id, tokenId) ? { ...t, status: 'arrived' } : t)),
+      );
+      setSnapshot((s) => {
+        if (!s?.next_in_line || !sameTokenId(s.next_in_line.id, tokenId)) return s;
+        return { ...s, next_in_line: { ...s.next_in_line, status: 'arrived' } };
+      });
+      try {
+        await patchTokenStatus(tokenId, status);
+        window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+        void loadToday();
+      } catch (err) {
+        setTokens(prevTokens);
+        setSnapshot(prevSnapshot);
+        toast.error(
+          getApiErrorDetail(err, 'Failed to mark arrival. Please check backend connection.'),
+        );
+      }
+      return;
+    }
+
+    if (status === 'in_consultation') {
+      const n = snapshot?.next_in_line;
+      if (!n || !sameTokenId(n.id, tokenId)) {
+        try {
+          await patchTokenStatus(tokenId, status);
+          window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+          void loadToday();
+        } catch (err) {
+          toast.error(getApiErrorDetail(err, 'Action failed'));
+        }
+        return;
+      }
+      const prevTokens = tokens.map((t) => ({ ...t }));
+      const prevSnapshot = cloneDoctorSnapshot(snapshot);
+      const nextTokens = tokens.map((t) =>
+        sameTokenId(t.id, tokenId) ? { ...t, status: 'in_consultation' } : t,
+      );
+      setTokens(nextTokens);
+      setSnapshot((s) => {
+        if (!s) return s;
+        return {
+          ...s,
+          current: { ...n, status: 'in_consultation' },
+          next_in_line: pickNextInLineFromTokens(nextTokens, [tokenId]),
+        };
+      });
+      try {
+        await patchTokenStatus(tokenId, status);
+        window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+        void loadToday();
+      } catch (err) {
+        setTokens(prevTokens);
+        setSnapshot(prevSnapshot);
+        toast.error(getApiErrorDetail(err, 'Action failed'));
+      }
+      return;
+    }
+
+    if (status === 'completed') {
+      const cur = snapshot?.current;
+      if (!cur || !sameTokenId(cur.id, tokenId)) {
+        try {
+          await patchTokenStatus(tokenId, status);
+          window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+          void loadToday();
+        } catch (err) {
+          toast.error(getApiErrorDetail(err, 'Action failed'));
+        }
+        return;
+      }
+      const prevTokens = tokens.map((t) => ({ ...t }));
+      const prevSnapshot = cloneDoctorSnapshot(snapshot);
+      const nextTokens = tokens.map((t) =>
+        sameTokenId(t.id, tokenId) ? { ...t, status: 'completed' } : t,
+      );
+      setTokens(nextTokens);
+      setSnapshot((s) => {
+        if (!s) return s;
+        return {
+          ...s,
+          current: null,
+          next_in_line: pickNextInLineFromTokens(nextTokens, [tokenId]),
+        };
+      });
+      try {
+        await patchTokenStatus(tokenId, status);
+        window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+        void loadToday();
+      } catch (err) {
+        setTokens(prevTokens);
+        setSnapshot(prevSnapshot);
+        toast.error(getApiErrorDetail(err, 'Action failed'));
+      }
+      return;
+    }
+
     try {
       await patchTokenStatus(tokenId, status);
       window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-      await loadToday();
+      void loadToday();
     } catch (err) {
       toast.error(
         getApiErrorDetail(
@@ -158,7 +322,7 @@ export default function DoctorDashboard() {
   const onReorder = async (tokenId) => {
     try {
       await reorderQueueToken(tokenId);
-      await loadToday();
+      void loadToday();
       toast.success('Token shifted down');
     } catch (err) {
       toast.error(getApiErrorDetail(err, 'Could not shift token'));
@@ -171,7 +335,7 @@ export default function DoctorDashboard() {
     try {
       await deleteToken(tokenId);
       toast.success('Token cancelled');
-      await loadToday();
+      void loadToday();
     } catch (err) {
       toast.error(getApiErrorDetail(err, 'Could not cancel token'));
     }

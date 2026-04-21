@@ -29,7 +29,7 @@ export function clearTokens() {
  * HARDCODED CUSTOM DOMAIN URL
  * Railway subdomain ISPs block kar dete hain, isliye Cloudflare domain use kar rahe hain.
  */
-const baseURL = 'https://api.sehatnxt.com';
+const baseURL = 'https://sehat-nxt-backend-7vqsn.ondigitalocean.app';
 
 console.log('[Sehatnxt] API Forced to:', baseURL);
 

@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Building2, Clock3, Edit3, Mail, Save, X } from 'lucide-react';
 import { getAccessToken } from '@/services/api';
-import { fetchProfileAndResolveClinic, resolveClinicId } from '@/services/userProfile';
+import {
+  fetchProfileAndResolveClinic,
+  resolveClinicId,
+  readPersistedClinicIdFromStorage,
+} from '@/services/userProfile';
 import { applyProfileToSession } from '@/lib/approvalPipeline';
 import { fetchClinicById, patchClinic } from '@/services/clinicApi';
 import { getApiErrorDetail, isConnectionFailure } from '@/lib/apiError';
+import { readPageNavCache, writePageNavCache, pageNavKeys } from '@/lib/pageNavCache';
 import { toast } from 'sonner';
 
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -76,14 +81,16 @@ function toFormState(clinicData) {
 }
 
 export default function ClinicPage() {
-  const [clinic, setClinic] = useState(null);
-  const [profileRole, setProfileRole] = useState(null);
-  const [isClinicOwner, setIsClinicOwner] = useState(false);
-  const [hint, setHint] = useState(null);
-  const [isLoading, setIsLoading] = useState(true);
+  const boot = useMemo(() => readPageNavCache(pageNavKeys.clinicPage()), []);
+  const hasBootContent = !!(boot && (boot.clinic != null || boot.hint));
+  const [clinic, setClinic] = useState(() => boot?.clinic ?? null);
+  const [profileRole, setProfileRole] = useState(() => boot?.profileRole ?? null);
+  const [isClinicOwner, setIsClinicOwner] = useState(() => !!boot?.isClinicOwner);
+  const [hint, setHint] = useState(() => boot?.hint ?? null);
+  const [isLoading, setIsLoading] = useState(() => !hasBootContent);
   const [isEditing, setIsEditing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
-  const [form, setForm] = useState(() => toFormState(null));
+  const [form, setForm] = useState(() => toFormState(boot?.clinic ?? null));
 
   const isMainDoctor = useMemo(() => {
     return (
@@ -98,9 +105,14 @@ export default function ClinicPage() {
 
   const load = useCallback(async () => {
     if (!getAccessToken()) return;
-    setIsLoading(true);
+    const warm = readPageNavCache(pageNavKeys.clinicPage());
+    if (!warm?.clinic && !warm?.hint) setIsLoading(true);
     setHint(null);
     try {
+      const persistedCid = readPersistedClinicIdFromStorage();
+      const clinicEarlyPromise =
+        persistedCid != null ? fetchClinicById(persistedCid).catch(() => null) : null;
+
       const { profile: p } = await fetchProfileAndResolveClinic();
       setProfileRole(p?.role || null);
       setIsClinicOwner(!!(p?.is_owner ?? p?.is_clinic_owner));
@@ -110,11 +122,29 @@ export default function ClinicPage() {
         setClinic(null);
         setForm(toFormState(null));
         setHint('Link your account to a clinic to see details.');
+        writePageNavCache(pageNavKeys.clinicPage(), {
+          clinic: null,
+          profileRole: p?.role || null,
+          isClinicOwner: !!(p?.is_owner ?? p?.is_clinic_owner),
+          hint: 'Link your account to a clinic to see details.',
+        });
         return;
       }
-      const data = await fetchClinicById(cid);
+      let data = null;
+      if (persistedCid != null && String(persistedCid) === String(cid) && clinicEarlyPromise) {
+        data = await clinicEarlyPromise;
+      }
+      if (!data) {
+        data = await fetchClinicById(cid);
+      }
       setClinic(data);
       setForm(toFormState(data));
+      writePageNavCache(pageNavKeys.clinicPage(), {
+        clinic: data,
+        profileRole: p?.role || null,
+        isClinicOwner: !!(p?.is_owner ?? p?.is_clinic_owner),
+        hint: null,
+      });
     } catch (e) {
       setClinic(null);
       if (isConnectionFailure(e)) {
@@ -165,6 +195,12 @@ export default function ClinicPage() {
       setClinic(nextClinic);
       setForm(toFormState(nextClinic));
       setIsEditing(false);
+      writePageNavCache(pageNavKeys.clinicPage(), {
+        clinic: nextClinic,
+        profileRole,
+        isClinicOwner,
+        hint: null,
+      });
       toast.success('Clinic details saved');
     } catch (e) {
       toast.error(getApiErrorDetail(e, 'Could not save clinic details'));

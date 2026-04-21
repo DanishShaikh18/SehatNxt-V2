@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Users, Activity, CheckCircle2, ListOrdered, Calendar } from 'lucide-react';
+import { Users, Activity, CheckCircle2, ListOrdered, Calendar, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getAccessToken } from '@/services/api';
 import { fetchProfileAndResolveClinic, resolveClinicId } from '@/services/userProfile';
@@ -14,6 +14,16 @@ import {
 } from '@/services/clinicApi';
 import { todayIsoLocal } from '@/lib/queueMetrics';
 import { getApiErrorDetail, isBenignDashboardDataError, isConnectionFailure } from '@/lib/apiError';
+import {
+  readReceptionistDashboardNavCache,
+  writeReceptionistDashboardNavCache,
+  invalidateReceptionistDashboardNavCache,
+} from '@/lib/dashboardNavCache';
+
+function receptionistBoot() {
+  const day = todayIsoLocal();
+  return { day, snap: readReceptionistDashboardNavCache(day) };
+}
 
 function formatQueueDateLong(iso) {
   const parts = String(iso || '').split('-');
@@ -49,21 +59,51 @@ function MetricCard({ label, value, valueSuffix, icon, iconBg }) {
 
 const ACTIVE = new Set(['waiting', 'arrived', 'in_consultation']);
 
+const ARRIVED_BUSY_MAX_MS = 900;
+
 export default function ReceptionistDashboard() {
-  const [clinicId, setClinicId] = useState(null);
-  const [queueRows, setQueueRows] = useState([]);
-  const [metrics, setMetrics] = useState({ total: 0, active: 0, completed: 0 });
+  const boot = useMemo(() => receptionistBoot(), []);
+  const [clinicId, setClinicId] = useState(() => boot.snap?.clinicId ?? null);
+  const [queueRows, setQueueRows] = useState(() => boot.snap?.queueRows ?? []);
+  const [metrics, setMetrics] = useState(
+    () => boot.snap?.metrics ?? { total: 0, active: 0, completed: 0 },
+  );
   const [loadHint, setLoadHint] = useState(null);
   const [busyId, setBusyId] = useState(null);
-  const [queueDate, setQueueDate] = useState(() => todayIsoLocal());
+  const [queueDate, setQueueDate] = useState(() => boot.snap?.queueDate ?? boot.day);
+  const [refreshing, setRefreshing] = useState(false);
+  /** Skip repeated profile/clinic resolve on 30s poll once clinic id is known. */
+  const cachedClinicIdRef = useRef(boot.snap?.clinicId ?? null);
+  const hasFetchedOnceRef = useRef(!!boot.snap);
+  const arrivedBusyTimerRef = useRef(null);
+
+  const releaseArrivedRowBusy = useCallback((tid) => {
+    if (arrivedBusyTimerRef.current) {
+      clearTimeout(arrivedBusyTimerRef.current);
+      arrivedBusyTimerRef.current = null;
+    }
+    setBusyId((id) => (id != null && String(id) === String(tid) ? null : id));
+  }, []);
 
   const refresh = useCallback(async () => {
-    if (!getAccessToken()) return;
+    if (!getAccessToken()) {
+      invalidateReceptionistDashboardNavCache();
+      cachedClinicIdRef.current = null;
+      return;
+    }
+    const isBackground = hasFetchedOnceRef.current;
+    if (isBackground) setRefreshing(true);
     setLoadHint(null);
     try {
-      const { profile: p, clinicId: cidFromApi } = await fetchProfileAndResolveClinic();
-      const cid = cidFromApi ?? resolveClinicId(p);
-      applyProfileToSession(p);
+      let cid = cachedClinicIdRef.current;
+      if (cid == null) {
+        const { profile: p, clinicId: cidFromApi } = await fetchProfileAndResolveClinic();
+        cid = cidFromApi ?? resolveClinicId(p);
+        applyProfileToSession(p);
+        if (cid != null) {
+          cachedClinicIdRef.current = cid;
+        }
+      }
       if (cid == null) {
         setClinicId(null);
         setQueueRows([]);
@@ -76,11 +116,12 @@ export default function ReceptionistDashboard() {
         fetchClinicStats(cid, day),
         fetchClinicQueueLive(cid, { queueDate: day }),
       ]);
-      setMetrics({
+      const nextMetrics = {
         total: stats?.total ?? 0,
         active: stats?.active ?? 0,
         completed: stats?.completed ?? 0,
-      });
+      };
+      setMetrics(nextMetrics);
       const flat = (Array.isArray(live) ? live : []).filter((t) => ACTIVE.has(t.status));
       flat.sort((a, b) => {
         const na = (a.doctor_name || '').localeCompare(b.doctor_name || '');
@@ -88,6 +129,12 @@ export default function ReceptionistDashboard() {
         return (a.token_number || 0) - (b.token_number || 0);
       });
       setQueueRows(flat);
+      writeReceptionistDashboardNavCache({
+        queueDate: day,
+        clinicId: cid,
+        metrics: nextMetrics,
+        queueRows: flat,
+      });
     } catch (e) {
       if (isConnectionFailure(e)) {
         toast.error(getApiErrorDetail(e, 'Could not load overview.'));
@@ -98,6 +145,9 @@ export default function ReceptionistDashboard() {
           : e?.detail || e?.message || 'Could not load overview.');
       setMetrics({ total: 0, active: 0, completed: 0 });
       setQueueRows([]);
+    } finally {
+      hasFetchedOnceRef.current = true;
+      setRefreshing(false);
     }
   }, [queueDate]);
 
@@ -106,23 +156,57 @@ export default function ReceptionistDashboard() {
   }, [refresh]);
 
   useEffect(() => {
+    const onSession = () => {
+      invalidateReceptionistDashboardNavCache();
+      cachedClinicIdRef.current = null;
+      if (getAccessToken()) void refresh();
+    };
+    window.addEventListener('sehatnxt-session', onSession);
+    return () => window.removeEventListener('sehatnxt-session', onSession);
+  }, [refresh]);
+
+  useEffect(() => {
     const id = setInterval(refresh, 30_000);
     return () => clearInterval(id);
   }, [refresh]);
 
-  const onMarkArrived = async (tokenId) => {
+  useEffect(
+    () => () => {
+      if (arrivedBusyTimerRef.current) {
+        clearTimeout(arrivedBusyTimerRef.current);
+        arrivedBusyTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
+  const sameTokenId = (a, b) => String(a) === String(b);
+
+  const onMarkArrived = (tokenId) => {
+    const prevRows = queueRows.map((r) => ({ ...r }));
+    setQueueRows((rows) =>
+      rows.map((r) => (sameTokenId(r.id, tokenId) ? { ...r, status: 'arrived' } : r)),
+    );
     setBusyId(tokenId);
-    try {
-      await patchTokenStatus(tokenId, 'arrived');
-      window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-      await refresh();
-    } catch (e) {
-      toast.error(
-        getApiErrorDetail(e, 'Failed to mark arrival. Please check backend connection.'),
-      );
-    } finally {
-      setBusyId(null);
-    }
+    arrivedBusyTimerRef.current = setTimeout(
+      () => releaseArrivedRowBusy(tokenId),
+      ARRIVED_BUSY_MAX_MS,
+    );
+
+    void (async () => {
+      try {
+        await patchTokenStatus(tokenId, 'arrived');
+        releaseArrivedRowBusy(tokenId);
+        window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+        void refresh();
+      } catch (e) {
+        releaseArrivedRowBusy(tokenId);
+        setQueueRows(prevRows);
+        toast.error(
+          getApiErrorDetail(e, 'Failed to mark arrival. Please check backend connection.'),
+        );
+      }
+    })();
   };
 
   const onCancel = async (tokenId) => {
@@ -162,6 +246,12 @@ export default function ReceptionistDashboard() {
               Front desk
             </span>
             <span className="text-xs font-medium text-slate-500">Clinic-wide queue</span>
+            {refreshing ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                Updating
+              </span>
+            ) : null}
           </div>
           <h1 className="text-3xl font-bold tracking-tight text-slate-900 md:text-4xl">Dashboard</h1>
           <p className="max-w-xl text-base font-medium text-slate-500">

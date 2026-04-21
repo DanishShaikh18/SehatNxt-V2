@@ -11,12 +11,17 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getAccessToken } from '@/services/api';
-import { fetchProfileAndResolveClinic, resolveClinicId } from '@/services/userProfile';
+import {
+  fetchProfileAndResolveClinic,
+  resolveClinicId,
+  readPersistedClinicIdFromStorage,
+} from '@/services/userProfile';
 import { applyProfileToSession } from '@/lib/approvalPipeline';
 import { getApiErrorDetail, isConnectionFailure } from '@/lib/apiError';
 import { isUuidString } from '@/lib/dateLocal';
 import { useUserRole } from '@/context/UserRoleContext';
 import DoctorDashboard from '@/pages/dashboard/DoctorDashboard';
+import { slotHasServerBreakFlag } from '@/lib/slotScheduledBreaks';
 import {
   fetchClinicMembers,
   fetchClinicStats,
@@ -33,6 +38,7 @@ import {
   useQueueManagementCache,
   queueManagementCacheKey,
 } from '@/context/QueueManagementCacheContext';
+import { mergePageNavCache, readPageNavCache, writePageNavCache, pageNavKeys } from '@/lib/pageNavCache';
 
 function isAbortError(err) {
   const c = err?.code;
@@ -71,6 +77,8 @@ export default function QueueManagement() {
   const { isDoctor, isOwner, isReceptionist } = useUserRole();
   const cache = useQueueManagementCache();
   const abortRef = useRef(null);
+  /** Row action busy clears at 900ms max or when API settles (whichever first). */
+  const rowActionBusyTimerRef = useRef(null);
   const [filterDoctorId, setFilterDoctorId] = useState('all');
   const [me, setMe] = useState(null);
   const [apiMembers, setApiMembers] = useState(null);
@@ -85,28 +93,48 @@ export default function QueueManagement() {
   const [actionBusyId, setActionBusyId] = useState(null);
   const [queueDate, setQueueDate] = useState(() => todayIsoLocal());
 
-  const clinicId = me != null ? resolveClinicId(me) : null;
+  /** Stable string id so in-memory + session caches match before/after `/auth/me`. */
+  const clinicId = useMemo(() => {
+    const fromProfile = me != null ? resolveClinicId(me) : null;
+    const fromSession = readPersistedClinicIdFromStorage();
+    const raw = fromProfile ?? fromSession;
+    return raw != null && raw !== '' ? String(raw) : null;
+  }, [me]);
+
+  const doctorListNavKey = clinicId ? pageNavKeys.queueClinicDoctorLists(clinicId) : null;
 
   const loadApiMembers = useCallback(async () => {
     if (!clinicId || !getAccessToken() || !isOwner) return;
+    const cached = readPageNavCache(doctorListNavKey);
+    if (cached?.apiMembers?.doctors?.length) {
+      setApiMembers(cached.apiMembers);
+    }
     try {
       const data = await fetchClinicMembers(clinicId);
       setApiMembers(data);
+      mergePageNavCache(doctorListNavKey, { apiMembers: data });
     } catch {
-      setApiMembers(null);
       toast.error('Could not load clinic members');
     }
-  }, [clinicId, isOwner]);
+  }, [clinicId, isOwner, doctorListNavKey]);
 
   const loadBookable = useCallback(async () => {
     if (!clinicId || !getAccessToken() || isOwner) return;
+    const cached = readPageNavCache(doctorListNavKey);
+    if (Array.isArray(cached?.bookableDoctors) && cached.bookableDoctors.length) {
+      setBookableDoctors(cached.bookableDoctors);
+    }
     try {
       const list = await fetchBookableDoctors(clinicId);
-      setBookableDoctors(Array.isArray(list) ? list : []);
+      const next = Array.isArray(list) ? list : [];
+      setBookableDoctors(next);
+      mergePageNavCache(doctorListNavKey, { bookableDoctors: next });
     } catch {
-      setBookableDoctors([]);
+      if (!cached?.bookableDoctors?.length) {
+        setBookableDoctors([]);
+      }
     }
-  }, [clinicId, isOwner]);
+  }, [clinicId, isOwner, doctorListNavKey]);
 
   const refreshQueueData = useCallback(
     async (mode = 'foreground') => {
@@ -152,6 +180,10 @@ export default function QueueManagement() {
         setQueueStats(statsData);
         setLiveRows(list);
         cache.set(key, statsData, list);
+        writePageNavCache(pageNavKeys.queueManagement(String(clinicId), queueDate, filterDoctorId), {
+          stats: statsData,
+          rows: list,
+        });
       } catch (err) {
         if (isAbortError(err) || signal.aborted) return;
         const snap = cache.get(key);
@@ -191,18 +223,31 @@ export default function QueueManagement() {
   }, []);
 
   useEffect(() => {
-    if (!clinicId || !getAccessToken()) {
+    if (!getAccessToken()) {
       setQueueStats(null);
       setLiveRows([]);
       setStatsLoading(false);
       setBgRefreshing(false);
       return;
     }
+    if (!clinicId) {
+      setStatsLoading(false);
+      setBgRefreshing(false);
+      return;
+    }
     const key = queueManagementCacheKey(clinicId, queueDate, filterDoctorId);
     const snap = cache.get(key);
+    const navKey = pageNavKeys.queueManagement(String(clinicId), queueDate, filterDoctorId);
+    const navSnap = readPageNavCache(navKey);
     if (snap) {
       setQueueStats(snap.stats);
       setLiveRows(snap.rows);
+      setStatsLoading(false);
+      void refreshQueueData('background');
+    } else if (navSnap?.stats != null && Array.isArray(navSnap.rows)) {
+      setQueueStats(navSnap.stats);
+      setLiveRows(navSnap.rows);
+      cache.set(key, navSnap.stats, navSnap.rows);
       setStatsLoading(false);
       void refreshQueueData('background');
     } else {
@@ -241,7 +286,7 @@ export default function QueueManagement() {
       }
       setSlotBoardLoading(true);
       try {
-        const res = await fetchAvailableSlots(filterDoctorId, queueDate);
+        const res = await fetchAvailableSlots(filterDoctorId, queueDate, { clinicId });
         if (cancelled) return;
         const grouped = res?.grouped || {};
         const all = ['Morning', 'Afternoon', 'Evening', 'Night']
@@ -258,7 +303,7 @@ export default function QueueManagement() {
     return () => {
       cancelled = true;
     };
-  }, [filterDoctorId, queueDate]);
+  }, [filterDoctorId, queueDate, clinicId]);
 
   if (isDoctor && !isOwner) {
     return <DoctorDashboard />;
@@ -307,11 +352,97 @@ export default function QueueManagement() {
     return `${first}-minute`;
   }, [slotBoard]);
 
+  const sameTokenId = (a, b) => String(a) === String(b);
+
+  const ROW_ACTION_BUSY_MAX_MS = 900;
+
+  const releaseRowActionBusy = (tid) => {
+    if (rowActionBusyTimerRef.current) {
+      clearTimeout(rowActionBusyTimerRef.current);
+      rowActionBusyTimerRef.current = null;
+    }
+    setActionBusyId((id) => (id != null && sameTokenId(id, tid) ? null : id));
+  };
+
+  useEffect(
+    () => () => {
+      if (rowActionBusyTimerRef.current) {
+        clearTimeout(rowActionBusyTimerRef.current);
+        rowActionBusyTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
   const runStatus = async (tokenId, status) => {
+    if (status === 'arrived') {
+      const prevLiveRows = liveRows.map((r) => ({ ...r }));
+      setLiveRows((rows) =>
+        rows.map((r) => (sameTokenId(r.id, tokenId) ? { ...r, status: 'arrived' } : r)),
+      );
+      setActionBusyId(tokenId);
+      rowActionBusyTimerRef.current = setTimeout(
+        () => releaseRowActionBusy(tokenId),
+        ROW_ACTION_BUSY_MAX_MS,
+      );
+
+      void (async () => {
+        try {
+          await patchTokenStatus(tokenId, status);
+          releaseRowActionBusy(tokenId);
+          window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+          void refreshQueueData('background');
+          toast.success('Token updated');
+        } catch (err) {
+          releaseRowActionBusy(tokenId);
+          setLiveRows(prevLiveRows);
+          toast.error(
+            getApiErrorDetail(
+              err,
+              'Failed to mark arrival. Please check backend connection.',
+            ),
+          );
+        }
+      })();
+      return;
+    }
+
+    if (status === 'in_consultation' || status === 'completed') {
+      const prevLiveRows = liveRows.map((r) => ({ ...r }));
+      if (status === 'completed') {
+        setLiveRows((rows) => rows.filter((r) => !sameTokenId(r.id, tokenId)));
+      } else {
+        setLiveRows((rows) =>
+          rows.map((r) =>
+            sameTokenId(r.id, tokenId) ? { ...r, status: 'in_consultation' } : r,
+          ),
+        );
+      }
+      setActionBusyId(tokenId);
+      rowActionBusyTimerRef.current = setTimeout(
+        () => releaseRowActionBusy(tokenId),
+        ROW_ACTION_BUSY_MAX_MS,
+      );
+      void (async () => {
+        try {
+          await patchTokenStatus(tokenId, status);
+          releaseRowActionBusy(tokenId);
+          window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+          void refreshQueueData('background');
+          toast.success('Token updated');
+        } catch (err) {
+          releaseRowActionBusy(tokenId);
+          setLiveRows(prevLiveRows);
+          toast.error(getApiErrorDetail(err, 'Could not update token'));
+        }
+      })();
+      return;
+    }
+
     setActionBusyId(tokenId);
     try {
       await patchTokenStatus(tokenId, status);
-      await refreshQueueData('background');
+      void refreshQueueData('background');
       toast.success('Token updated');
     } catch (err) {
       toast.error(
@@ -331,7 +462,7 @@ export default function QueueManagement() {
     setActionBusyId(tokenId);
     try {
       const res = await reorderQueueToken(tokenId);
-      await refreshQueueData('background');
+      void refreshQueueData('background');
       const toTime = res?.slot_start_time ? ` to ${formatTime12(res.slot_start_time)}` : '';
       toast.success(`Token shifted${toTime}`);
     } catch (err) {
@@ -639,17 +770,32 @@ export default function QueueManagement() {
                 {slotBoard.map((slot) => {
                   const row = tokenBySlotId.get(String(slot.id));
                   const occupied = !!row;
+                  const inBreak = slotHasServerBreakFlag(slot);
                   return (
                     <div
                       key={slot.id}
                       className={`rounded-2xl border px-4 py-3 ${
-                        occupied ? 'border-blue-200 bg-blue-50' : 'border-emerald-200 bg-emerald-50'
+                        inBreak
+                          ? 'border-amber-200 bg-amber-50'
+                          : occupied
+                            ? 'border-blue-200 bg-blue-50'
+                            : 'border-emerald-200 bg-emerald-50'
                       }`}
                     >
                       <p className="text-xs font-semibold text-slate-500">
                         {formatTime12(slot.start_time)} - {formatTime12(slot.end_time)}
                       </p>
-                      {occupied ? (
+                      {inBreak ? (
+                        <>
+                          <p className="mt-1 text-sm font-bold text-amber-900">Scheduled break</p>
+                          <p className="text-xs text-amber-800/90">Not bookable · staff visibility only</p>
+                          {occupied ? (
+                            <p className="mt-1 text-[11px] font-medium text-amber-900/80">
+                              Token #{row.token_number} mapped here — resolve if unintended
+                            </p>
+                          ) : null}
+                        </>
+                      ) : occupied ? (
                         <>
                           <p className="mt-1 text-sm font-bold text-slate-900">Token #{row.token_number}</p>
                           <p className="text-xs text-slate-600">{row.patient_name || 'Walk-in'}</p>

@@ -1,12 +1,12 @@
 {
   "expo": {
-    "name": "sec",
+    "name": "Sehat Nxt",
     "slug": "sec",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/public/Sehatnxtlogo.png",
+    "icon": "./assets/public/Sehatnxtlogo-app-icon.png",
     "splash": {
-      "image": "./assets/public/Sehatnxtlogo.png",
+      "image": "./assets/public/Sehatnxtlogo-app-icon.png",
       "resizeMode": "contain",
       "backgroundColor": "#ffffff"
     },
@@ -24,7 +24,7 @@
     "android": {
       "usesCleartextTraffic": true,
       "adaptiveIcon": {
-        "foregroundImage": "./assets/public/Sehatnxtlogo.png",
+        "foregroundImage": "./assets/public/Sehatnxtlogo-app-icon.png",
         "backgroundColor": "#ffffff"
       },
       "config": {
@@ -34,12 +34,14 @@
       },
       "permissions": [
         "ACCESS_COARSE_LOCATION",
-        "ACCESS_FINE_LOCATION"
+        "ACCESS_FINE_LOCATION",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_FINE_LOCATION"
       ],
       "package": "com.anonymous.sec"
     },
     "web": {
-      "favicon": "./assets/public/Sehatnxtlogo.png"
+      "favicon": "./assets/public/Sehatnxtlogo-app-icon.png"
     },
     "plugins": [
       "expo-font",
@@ -51,6 +53,12 @@
           "locationWhenInUsePermission": "SehatNxt uses your location to show nearby doctors and directions."
         }
       ]
-    ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "5a272df6-ae5e-4f9f-a68b-645ad3c2cb3e"
+      }
+    },
+    "owner": "sehat_nxt"
   }
 }

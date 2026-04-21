@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   User,
   Mail,
@@ -14,6 +14,7 @@ import { readUserData } from '@/lib/approvalPipeline';
 import { useUserRole } from '@/context/UserRoleContext';
 import { fetchUserProfile, patchMyProfile } from '@/services/userProfile';
 import { getApiErrorDetail } from '@/lib/apiError';
+import { readPageNavCache, writePageNavCache, pageNavKeys } from '@/lib/pageNavCache';
 import { toast } from 'sonner';
 
 const PROFILE_KEY = 'sehatnxt_doctor_profile_v1';
@@ -30,20 +31,26 @@ export default function Profile() {
   const { isReceptionist } = useUserRole();
   const u = readUserData();
   const saved = loadSavedProfile();
-  const [fromApi, setFromApi] = useState(null);
+  const boot = useMemo(() => readPageNavCache(pageNavKeys.profile()), []);
+  const [fromApi, setFromApi] = useState(() =>
+    boot?.hasDoctorProfile ? { raw: { doctor_profile: {} } } : null,
+  );
 
-  const [profile, setProfile] = useState(() => ({
-    name: saved.name ?? u.name ?? 'Dr. Rahul Sharma',
-    email: saved.email ?? u.email ?? 'drrahul@cityhospital.com',
-    phone: saved.phone ?? u.phone ?? '9876543210',
-    regNo: saved.regNo ?? 'MH12345',
-    spec: saved.spec ?? 'Cardiologist',
-    degree: saved.degree ?? '',
-    exp: saved.exp ?? '12',
-    fees: saved.fees ?? '',
-    avgTime: saved.avgTime ?? '',
-    bio: saved.bio ?? '',
-  }));
+  const [profile, setProfile] = useState(() => {
+    const defaults = {
+      name: saved.name ?? u.name ?? 'Dr. Rahul Sharma',
+      email: saved.email ?? u.email ?? 'drrahul@cityhospital.com',
+      phone: saved.phone ?? u.phone ?? '9876543210',
+      regNo: saved.regNo ?? 'MH12345',
+      spec: saved.spec ?? 'Cardiologist',
+      degree: saved.degree ?? '',
+      exp: saved.exp ?? '12',
+      fees: saved.fees ?? '',
+      avgTime: saved.avgTime ?? '',
+      bio: saved.bio ?? '',
+    };
+    return boot?.profile ? { ...defaults, ...boot.profile } : defaults;
+  });
 
   const [savedToast, setSavedToast] = useState(false);
 
@@ -56,23 +63,37 @@ export default function Profile() {
         setFromApi(p);
         const dp = p.raw?.doctor_profile;
         if (dp) {
-          setProfile((prev) => ({
-            ...prev,
-            name: p.name || prev.name,
-            phone: p.phone || prev.phone,
-            regNo: dp.registration_number ?? prev.regNo,
-            spec: dp.specialization ?? prev.spec,
-            degree: dp.qualification ?? prev.degree,
-            exp: String(dp.experience_years ?? prev.exp),
-            avgTime: dp.avg_consultation_time != null ? String(dp.avg_consultation_time) : prev.avgTime,
-            fees: dp.consultation_fee != null ? String(dp.consultation_fee) : prev.fees,
-          }));
+          setProfile((prev) => {
+            const next = {
+              ...prev,
+              name: p.name || prev.name,
+              phone: p.phone || prev.phone,
+              regNo: dp.registration_number ?? prev.regNo,
+              spec: dp.specialization ?? prev.spec,
+              degree: dp.qualification ?? prev.degree,
+              exp: String(dp.experience_years ?? prev.exp),
+              avgTime: dp.avg_consultation_time != null ? String(dp.avg_consultation_time) : prev.avgTime,
+              fees: dp.consultation_fee != null ? String(dp.consultation_fee) : prev.fees,
+            };
+            writePageNavCache(pageNavKeys.profile(), {
+              profile: next,
+              hasDoctorProfile: true,
+            });
+            return next;
+          });
         } else {
-          setProfile((prev) => ({
-            ...prev,
-            name: p.name || prev.name,
-            phone: p.phone || prev.phone,
-          }));
+          setProfile((prev) => {
+            const next = {
+              ...prev,
+              name: p.name || prev.name,
+              phone: p.phone || prev.phone,
+            };
+            writePageNavCache(pageNavKeys.profile(), {
+              profile: next,
+              hasDoctorProfile: false,
+            });
+            return next;
+          });
         }
       } catch {
         /* offline */
@@ -104,6 +125,10 @@ export default function Profile() {
         };
     try {
       await patchMyProfile(patch);
+      writePageNavCache(pageNavKeys.profile(), {
+        profile,
+        hasDoctorProfile: !!fromApi?.raw?.doctor_profile,
+      });
       toast.success('Profile synced with server');
       setSavedToast(true);
       window.setTimeout(() => setSavedToast(false), 2200);

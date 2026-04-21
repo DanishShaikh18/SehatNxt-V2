@@ -1,4 +1,5 @@
 import api from './api';
+import { applyBreakRowsToSlotsFlat } from '@/lib/slotScheduledBreaks';
 
 /**
  * POST /api/v1/clinics/ — creator becomes clinic owner (Main Doctor).
@@ -183,7 +184,7 @@ export async function fetchMyQueueToday() {
 
 /** PATCH /api/v1/queue/token/{tokenId}/status — body { status } */
 export async function patchTokenStatus(tokenId, status) {
-  const { data } = await api.patch(`/api/v1/queue/token/${tokenId}/status`, { status });
+  const { data } = await api.patch(`/api/v1/queue/token/${tokenId}/status`, { status }, { timeout: 30_000 });
   return data;
 }
 
@@ -250,12 +251,47 @@ export function normalizeSlotsResponse(data) {
   return { grouped, flat };
 }
 
-/** GET /api/v1/slots/{doctorId}/{yyyy-mm-dd} — doctorId may be UUID or `me` (with Bearer). */
-export async function fetchAvailableSlots(doctorId, slotDateYyyyMmDd) {
+/** Re-bucket flat slots after enrichment (preserves `time_period` when valid). */
+function rebuildGroupedFromFlat(flat) {
+  const grouped = Object.fromEntries(SLOT_PERIODS.map((p) => [p, []]));
+  for (const s of flat) {
+    const p =
+      s?.time_period && grouped[s.time_period] != null ? s.time_period : inferPeriodFromStart(s.start_time);
+    grouped[p].push(s);
+  }
+  for (const p of SLOT_PERIODS) {
+    grouped[p].sort((a, b) => String(a.start_time).localeCompare(String(b.start_time)));
+  }
+  const sortedFlat = [...flat].sort((a, b) => String(a.start_time).localeCompare(String(b.start_time)));
+  return { grouped, flat: sortedFlat };
+}
+
+/**
+ * GET /api/v1/slots/{doctorId}/{yyyy-mm-dd} — doctorId may be UUID or `me` (with Bearer).
+ * @param {string} doctorId
+ * @param {string} slotDateYyyyMmDd
+ * @param {{ clinicId?: string | null }} [options] When `clinicId` is set, merges GET scheduled-breaks so break windows are always marked (matches server even if slot payload lacked flags).
+ */
+export async function fetchAvailableSlots(doctorId, slotDateYyyyMmDd, options = {}) {
+  const { clinicId } = options;
   const { data } = await api.get(
     `/api/v1/slots/${encodeURIComponent(doctorId)}/${slotDateYyyyMmDd}`,
   );
-  return normalizeSlotsResponse(data);
+  let normalized = normalizeSlotsResponse(data);
+  const cid = clinicId != null && String(clinicId).trim() !== '' ? String(clinicId) : null;
+  if (cid && doctorId && String(doctorId).toLowerCase() !== 'me') {
+    try {
+      const breaks = await fetchScheduledBreaks(cid, {
+        breakDate: slotDateYyyyMmDd,
+        doctorId,
+      });
+      const enrichedFlat = applyBreakRowsToSlotsFlat(normalized.flat || [], breaks);
+      normalized = rebuildGroupedFromFlat(enrichedFlat);
+    } catch {
+      /* keep server-only flags */
+    }
+  }
+  return normalized;
 }
 
 /**
