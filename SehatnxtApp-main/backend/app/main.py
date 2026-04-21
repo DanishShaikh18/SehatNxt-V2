@@ -1,14 +1,17 @@
-"""FastAPI application entry point."""
+"""FastAPI application entry point for DigitalOcean Production."""
 
+import os
+import logging
 from contextlib import asynccontextmanager
+
 from fastapi import Depends, FastAPI, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-import logging
 import redis.exceptions as redis_exceptions
-from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
+import uvicorn
 
 from app.core.config import get_settings
 from app.core.database import close_redis, engine, get_db, get_redis, async_session_factory
@@ -33,7 +36,7 @@ async def lifespan(app: FastAPI):
     try:
         async with engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
-        logger.info("🚀 Database: Connected Successfully")
+        logger.info("🚀 Production Database: Connected Successfully")
     except Exception as e:
         logger.error(f"❌ Database unreachable: {e}")
 
@@ -51,19 +54,19 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="SehatNxt API",
-    description="Live OPD Queue Management System (Production)",
+    description="Live OPD Queue Management System (DigitalOcean Production)",
     version=settings.APP_VERSION,
     lifespan=lifespan,
 )
 
 # ──────────────────── CORS CONFIGURATION ────────────────────
-# Note: Wildcard "*" does NOT work with allow_credentials=True in production browsers.
-# We must list our specific domains here.
+# Optimized for DigitalOcean + Vercel Production
 origins = [
-    "http://localhost:5173",            # Local Vite Dev
+    "http://localhost:5173",            # Local Vite
     "http://localhost:8081",            # Expo/Mobile Dev
-    "https://sehatnxt-app.vercel.app",   # Doctor Web App
-    "https://api.sehatnxt.com",         # Your Custom Backend Domain
+    "https://sehatnxt-app.vercel.app",  # Doctor Web App (Vercel)
+    "https://sehatnxt.com",             # Main Domain
+    "https://api.sehatnxt.com",         # Custom API Domain
 ]
 
 app.add_middleware(
@@ -104,7 +107,7 @@ async def sqlalchemy_exception_handler(request: Request, exc: SQLAlchemyError):
     return JSONResponse(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         content=error_response(
-            message="Database connection error. Please check if Supabase is active.",
+            message="Database connection error. Check Supabase status.",
             error_code="DATABASE_ERROR",
             detail=str(getattr(exc, "orig", exc)),
         ),
@@ -172,3 +175,11 @@ async def health_check():
             "domain": "api.sehatnxt.com"
         },
     )
+
+# ──────────────────── DIGITALOCEAN PORT HANDLING ────────────────────
+
+if __name__ == "__main__":
+    # DO sets the PORT environment variable automatically
+    port = int(os.environ.get("PORT", 8000))
+    # '0.0.0.0' is required for the container to be reachable externally
+    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False)
