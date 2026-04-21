@@ -1,0 +1,113 @@
+"""CRUD for planned doctor breaks (lunch / emergency windows)."""
+
+from __future__ import annotations
+
+from datetime import date, time
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.exceptions import InsufficientPermissionsError
+from app.models.clinic import Clinic
+from app.models.profile import Profile
+from app.models.scheduled_break import DoctorScheduledBreak
+from app.models.user import User, UserRole
+from app.services.queue_service import _assert_may_access_clinic
+
+
+def _parse_hhmm(s: str) -> time:
+    raw = (s or "").strip()
+    parts = raw.replace(".", ":").split(":")
+    if len(parts) >= 2:
+        h, m = int(parts[0]), int(parts[1])
+        return time(h % 24, min(m, 59))
+    raise ValueError("Invalid time; use HH:MM")
+
+
+def _break_to_dict(row: DoctorScheduledBreak) -> dict[str, Any]:
+    return {
+        "id": str(row.id),
+        "clinic_id": str(row.clinic_id),
+        "doctor_id": str(row.doctor_id),
+        "break_date": row.break_date.isoformat(),
+        "start_time": row.start_time.strftime("%H:%M"),
+        "end_time": row.end_time.strftime("%H:%M"),
+        "reason": row.reason,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+async def _assert_doctor_at_clinic(db: AsyncSession, doctor_id: UUID, clinic_id: UUID) -> None:
+    res = await db.execute(
+        select(Profile).where(Profile.id == doctor_id, Profile.clinic_id == clinic_id)
+    )
+    p = res.scalar_one_or_none()
+    if p is None:
+        raise InsufficientPermissionsError()
+
+
+async def create_scheduled_breaks(
+    db: AsyncSession,
+    actor: User,
+    clinic_id: UUID,
+    doctor_id: UUID,
+    break_date: date,
+    slots: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    await _assert_may_access_clinic(db, actor, clinic_id)
+    await _assert_doctor_at_clinic(db, doctor_id, clinic_id)
+
+    if actor.role == UserRole.doctor and actor.id != doctor_id:
+        ores = await db.execute(select(Clinic.owner_doctor_id).where(Clinic.id == clinic_id))
+        owner_id = ores.scalar_one_or_none()
+        if owner_id != actor.id:
+            raise InsufficientPermissionsError()
+
+    out: list[DoctorScheduledBreak] = []
+    for slot in slots:
+        st = _parse_hhmm(str(slot.get("start_time", "")))
+        en = _parse_hhmm(str(slot.get("end_time", "")))
+        reason_raw = slot.get("reason")
+        reason = (reason_raw.strip()[:500] if isinstance(reason_raw, str) and reason_raw.strip() else None)
+        row = DoctorScheduledBreak(
+            clinic_id=clinic_id,
+            doctor_id=doctor_id,
+            break_date=break_date,
+            start_time=st,
+            end_time=en,
+            reason=reason,
+        )
+        db.add(row)
+        out.append(row)
+    await db.flush()
+    return [_break_to_dict(r) for r in out]
+
+
+async def list_scheduled_breaks(
+    db: AsyncSession,
+    actor: User,
+    clinic_id: UUID,
+    break_date: date,
+    doctor_id: UUID | None,
+) -> list[dict[str, Any]]:
+    await _assert_may_access_clinic(db, actor, clinic_id)
+
+    eff_doctor_id = doctor_id
+    if actor.role == UserRole.doctor:
+        ores = await db.execute(select(Clinic.owner_doctor_id).where(Clinic.id == clinic_id))
+        owner_id = ores.scalar_one_or_none()
+        if owner_id != actor.id:
+            eff_doctor_id = actor.id
+
+    q = select(DoctorScheduledBreak).where(
+        DoctorScheduledBreak.clinic_id == clinic_id,
+        DoctorScheduledBreak.break_date == break_date,
+    )
+    if eff_doctor_id is not None:
+        q = q.where(DoctorScheduledBreak.doctor_id == eff_doctor_id)
+    q = q.order_by(DoctorScheduledBreak.start_time)
+    result = await db.execute(q)
+    rows = list(result.scalars().all())
+    return [_break_to_dict(r) for r in rows]

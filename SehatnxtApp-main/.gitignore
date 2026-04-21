@@ -1,0 +1,51 @@
+# =============================
+# Backend (Python)
+# =============================
+backend/.venv/
+backend/venv/
+backend/env/
+backend/__pycache__/
+backend/**/*.pyc
+backend/**/*.pyo
+backend/.pytest_cache/
+backend/.mypy_cache/
+backend/.ruff_cache/
+backend/.coverage
+backend/htmlcov/
+backend/.hypothesis/
+backend/.python-version
+
+# =============================
+# Frontend (Node / Vite / Expo)
+# =============================
+frontend/**/node_modules/
+frontend/**/dist/
+frontend/**/dist-ssr/
+frontend/**/.expo/
+frontend/**/.expo-shared/
+frontend/**/.next/
+frontend/**/.turbo/
+frontend/**/.cache/
+frontend/**/.parcel-cache/
+frontend/**/coverage/
+frontend/**/*.tsbuildinfo
+
+# =============================
+# Env / secrets
+# =============================
+backend/.env
+backend/.env.*
+frontend/**/.env
+frontend/**/.env.*
+*.pem
+*.key
+
+# =============================
+# IDE / OS junk
+# =============================
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

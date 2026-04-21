@@ -1,0 +1,44 @@
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// Bhai, yahan humne default target badal kar Railway kar diya hai
+const proxyTarget = process.env.VITE_PROXY_TARGET || 'https://sehatnxtapp-production.up.railway.app';
+
+// https://vite.dev/config/
+export default defineConfig({
+  /** Always load `.env` from this app folder (doctorwebapp), not the cwd. */
+  envDir: __dirname,
+  plugins: [react()],
+  resolve: {
+    alias: {
+      '@': path.resolve(__dirname, './src'),
+    },
+  },
+  server: {
+    /** Listen on all interfaces so 127.0.0.1, localhost, and embedded browsers resolve reliably. */
+    host: true,
+    port: 5173,
+    strictPort: true,
+    proxy: {
+      '/api/user/profile': {
+        target: proxyTarget,
+        changeOrigin: true,
+      },
+      '/api/v1': {
+        target: proxyTarget,
+        changeOrigin: true,
+        // Avoid premature proxy socket close (ECONNRESET) when the API is slow or restarting
+        timeout: 180_000,
+        proxyTimeout: 180_000,
+      },
+      '/api/clinics': {
+        target: proxyTarget,
+        changeOrigin: true,
+      },
+    },
+  },
+});

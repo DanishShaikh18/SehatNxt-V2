@@ -1,0 +1,20 @@
+{
+  "build": {
+    "production": {
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://api.sehatnxt.com"
+      },
+      "android": {
+        "buildType": "apk"
+      }
+    },
+    "preview": {
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://api.sehatnxt.com"
+      },
+      "android": {
+        "buildType": "apk"
+      }
+    }
+  }
+}

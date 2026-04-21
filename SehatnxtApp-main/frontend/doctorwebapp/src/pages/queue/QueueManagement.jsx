@@ -1,0 +1,682 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  Users,
+  Activity,
+  CheckCircle2,
+  UserPlus,
+  RefreshCw,
+  ChevronDown,
+  Calendar,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { getAccessToken } from '@/services/api';
+import { fetchProfileAndResolveClinic, resolveClinicId } from '@/services/userProfile';
+import { applyProfileToSession } from '@/lib/approvalPipeline';
+import { getApiErrorDetail, isConnectionFailure } from '@/lib/apiError';
+import { isUuidString } from '@/lib/dateLocal';
+import { useUserRole } from '@/context/UserRoleContext';
+import DoctorDashboard from '@/pages/dashboard/DoctorDashboard';
+import {
+  fetchClinicMembers,
+  fetchClinicStats,
+  fetchClinicQueueLive,
+  fetchBookableDoctors,
+  fetchAvailableSlots,
+  patchTokenStatus,
+  fetchQueueStats,
+  reorderQueueToken,
+  deleteToken,
+} from '@/services/clinicApi';
+import { todayIsoLocal } from '@/lib/queueMetrics';
+import {
+  useQueueManagementCache,
+  queueManagementCacheKey,
+} from '@/context/QueueManagementCacheContext';
+
+function isAbortError(err) {
+  const c = err?.code;
+  const n = err?.name;
+  return c === 'ERR_CANCELED' || n === 'CanceledError' || n === 'AbortError';
+}
+
+function formatQueueDateLong(iso) {
+  const parts = String(iso || '').split('-');
+  if (parts.length !== 3) return '';
+  const y = parseInt(parts[0], 10);
+  const m = parseInt(parts[1], 10);
+  const d = parseInt(parts[2], 10);
+  if (!y || !m || !d) return '';
+  return new Date(y, m - 1, d).toLocaleDateString(undefined, {
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  });
+}
+
+function formatTime12(raw) {
+  if (!raw) return '—';
+  const iso = String(raw).includes('T') ? String(raw) : `1970-01-01T${String(raw)}`;
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return String(raw).slice(0, 5);
+  return dt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
+}
+
+function isUuid(id) {
+  return typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id);
+}
+
+export default function QueueManagement() {
+  const { isDoctor, isOwner, isReceptionist } = useUserRole();
+  const cache = useQueueManagementCache();
+  const abortRef = useRef(null);
+  const [filterDoctorId, setFilterDoctorId] = useState('all');
+  const [me, setMe] = useState(null);
+  const [apiMembers, setApiMembers] = useState(null);
+  const [bookableDoctors, setBookableDoctors] = useState([]);
+  const [queueStats, setQueueStats] = useState(null);
+  /** Full-screen skeleton only when we have no stats yet for the current view (first paint). */
+  const [statsLoading, setStatsLoading] = useState(true);
+  const [liveRows, setLiveRows] = useState([]);
+  const [slotBoard, setSlotBoard] = useState([]);
+  const [slotBoardLoading, setSlotBoardLoading] = useState(false);
+  const [bgRefreshing, setBgRefreshing] = useState(false);
+  const [actionBusyId, setActionBusyId] = useState(null);
+  const [queueDate, setQueueDate] = useState(() => todayIsoLocal());
+
+  const clinicId = me != null ? resolveClinicId(me) : null;
+
+  const loadApiMembers = useCallback(async () => {
+    if (!clinicId || !getAccessToken() || !isOwner) return;
+    try {
+      const data = await fetchClinicMembers(clinicId);
+      setApiMembers(data);
+    } catch {
+      setApiMembers(null);
+      toast.error('Could not load clinic members');
+    }
+  }, [clinicId, isOwner]);
+
+  const loadBookable = useCallback(async () => {
+    if (!clinicId || !getAccessToken() || isOwner) return;
+    try {
+      const list = await fetchBookableDoctors(clinicId);
+      setBookableDoctors(Array.isArray(list) ? list : []);
+    } catch {
+      setBookableDoctors([]);
+    }
+  }, [clinicId, isOwner]);
+
+  const refreshQueueData = useCallback(
+    async (mode = 'foreground') => {
+      if (!getAccessToken() || !clinicId) return;
+      const key = queueManagementCacheKey(clinicId, queueDate, filterDoctorId);
+      const background = mode === 'background';
+
+      if (abortRef.current) {
+        abortRef.current.abort();
+      }
+      const ac = new AbortController();
+      abortRef.current = ac;
+      const { signal } = ac;
+
+      if (background) {
+        setBgRefreshing(true);
+      } else {
+        const snap = cache.get(key);
+        if (!snap) {
+          setStatsLoading(true);
+        }
+      }
+
+      try {
+        let statsPromise;
+        if (filterDoctorId === 'all') {
+          statsPromise = fetchClinicStats(clinicId, queueDate, { signal });
+        } else if (isUuid(filterDoctorId)) {
+          statsPromise = fetchQueueStats({ doctorId: filterDoctorId, queueDate, signal });
+        } else {
+          if (!signal.aborted) setStatsLoading(false);
+          if (!signal.aborted) setBgRefreshing(false);
+          return;
+        }
+        const rowsPromise = fetchClinicQueueLive(clinicId, {
+          queueDate,
+          doctorId: filterDoctorId === 'all' ? undefined : filterDoctorId,
+          signal,
+        });
+        const [statsData, rows] = await Promise.all([statsPromise, rowsPromise]);
+        if (signal.aborted) return;
+        const list = Array.isArray(rows) ? rows : [];
+        setQueueStats(statsData);
+        setLiveRows(list);
+        cache.set(key, statsData, list);
+      } catch (err) {
+        if (isAbortError(err) || signal.aborted) return;
+        const snap = cache.get(key);
+        if (!snap) {
+          setQueueStats(null);
+          setLiveRows([]);
+        }
+        if (isConnectionFailure(err) && !background) {
+          toast.error(getApiErrorDetail(err, 'Could not load queue'));
+        }
+      } finally {
+        if (!signal.aborted) {
+          setStatsLoading(false);
+          setBgRefreshing(false);
+        }
+      }
+    },
+    [clinicId, queueDate, filterDoctorId, cache],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      if (!getAccessToken()) return;
+      try {
+        const { profile: p } = await fetchProfileAndResolveClinic();
+        if (cancelled) return;
+        setMe(p);
+        applyProfileToSession(p);
+      } catch {
+        /* session handled elsewhere */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!clinicId || !getAccessToken()) {
+      setQueueStats(null);
+      setLiveRows([]);
+      setStatsLoading(false);
+      setBgRefreshing(false);
+      return;
+    }
+    const key = queueManagementCacheKey(clinicId, queueDate, filterDoctorId);
+    const snap = cache.get(key);
+    if (snap) {
+      setQueueStats(snap.stats);
+      setLiveRows(snap.rows);
+      setStatsLoading(false);
+      void refreshQueueData('background');
+    } else {
+      void refreshQueueData('foreground');
+    }
+  }, [clinicId, queueDate, filterDoctorId, cache, refreshQueueData]);
+
+  useEffect(() => {
+    const onQueueChanged = () => {
+      void refreshQueueData('background');
+    };
+    window.addEventListener('sehatnxt-queue-changed', onQueueChanged);
+    return () => window.removeEventListener('sehatnxt-queue-changed', onQueueChanged);
+  }, [refreshQueueData]);
+
+  useEffect(() => {
+    if (isOwner && clinicId) {
+      void loadApiMembers();
+    } else if (clinicId) {
+      void loadBookable();
+    }
+  }, [isOwner, clinicId, loadApiMembers, loadBookable]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadSlots = async () => {
+      if (!isUuid(filterDoctorId)) {
+        setSlotBoard([]);
+        return;
+      }
+      setSlotBoardLoading(true);
+      try {
+        const res = await fetchAvailableSlots(filterDoctorId, queueDate);
+        if (cancelled) return;
+        const grouped = res?.grouped || {};
+        const all = ['Morning', 'Afternoon', 'Evening', 'Night']
+          .flatMap((p) => (Array.isArray(grouped[p]) ? grouped[p] : []))
+          .sort((a, b) => String(a?.start_time || '').localeCompare(String(b?.start_time || '')));
+        setSlotBoard(all);
+      } catch {
+        if (!cancelled) setSlotBoard([]);
+      } finally {
+        if (!cancelled) setSlotBoardLoading(false);
+      }
+    };
+    void loadSlots();
+    return () => {
+      cancelled = true;
+    };
+  }, [filterDoctorId, queueDate]);
+
+  if (isDoctor && !isOwner) {
+    return <DoctorDashboard />;
+  }
+
+  const doctorOptions = useMemo(() => {
+    if (isOwner && apiMembers?.doctors?.length) {
+      return apiMembers.doctors.map((d) => ({
+        id: d.id,
+        name: d.name,
+        spec: d.role || d.specialization || 'Doctor',
+      }));
+    }
+    if (bookableDoctors.length) {
+      return bookableDoctors.map((d) => ({
+        id: d.id,
+        name: d.full_name || d.name,
+        spec: d.specialization || 'Doctor',
+      }));
+    }
+    return [];
+  }, [apiMembers, bookableDoctors, isOwner]);
+
+  const assignHref = isUuidString(filterDoctorId)
+    ? `/dashboard/queue/assign?doctorId=${encodeURIComponent(filterDoctorId)}`
+    : '/dashboard/queue/assign';
+
+  const total = queueStats?.total ?? 0;
+  const active = queueStats?.active ?? 0;
+  const completed = queueStats?.completed ?? 0;
+  const canCancel = (status) => status === 'waiting' || status === 'arrived';
+  const canShift = (status) => status === 'waiting' || status === 'arrived';
+  const canStart = (status) => status === 'arrived' && !isReceptionist;
+  const canEnd = (status) => status === 'in_consultation' && !isReceptionist;
+  const tokenBySlotId = useMemo(() => {
+    const map = new Map();
+    for (const row of liveRows) {
+      if (row?.slot_id) map.set(String(row.slot_id), row);
+    }
+    return map;
+  }, [liveRows]);
+  const slotIntervalLabel = useMemo(() => {
+    if (!slotBoard.length) return 'Variable interval';
+    const first = Number(slotBoard[0]?.slot_duration);
+    if (!Number.isFinite(first) || first <= 0) return 'Variable interval';
+    return `${first}-minute`;
+  }, [slotBoard]);
+
+  const runStatus = async (tokenId, status) => {
+    setActionBusyId(tokenId);
+    try {
+      await patchTokenStatus(tokenId, status);
+      await refreshQueueData('background');
+      toast.success('Token updated');
+    } catch (err) {
+      toast.error(
+        getApiErrorDetail(
+          err,
+          status === 'arrived'
+            ? 'Failed to mark arrival. Please check backend connection.'
+            : 'Could not update token',
+        ),
+      );
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const runShift = async (tokenId) => {
+    setActionBusyId(tokenId);
+    try {
+      const res = await reorderQueueToken(tokenId);
+      await refreshQueueData('background');
+      const toTime = res?.slot_start_time ? ` to ${formatTime12(res.slot_start_time)}` : '';
+      toast.success(`Token shifted${toTime}`);
+    } catch (err) {
+      toast.error(getApiErrorDetail(err, 'Could not shift token'));
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const runCancel = async (tokenId) => {
+    const ok = window.confirm('Cancel this token?');
+    if (!ok) return;
+    setActionBusyId(tokenId);
+    try {
+      await deleteToken(tokenId);
+      await refreshQueueData('background');
+      toast.success('Token cancelled');
+    } catch (err) {
+      toast.error(getApiErrorDetail(err, 'Could not cancel token'));
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-8 pb-4 font-jakarta md:space-y-10">
+      <header className="flex flex-col justify-between gap-6 xl:flex-row xl:items-start">
+        <div className="space-y-2">
+          <span className="text-[10px] font-black uppercase tracking-[0.4em] text-slate-400">Hospital queue</span>
+          <h1 className="text-4xl font-[900] italic tracking-tighter text-slate-950 md:text-6xl">Queue Management</h1>
+          <p className="max-w-2xl text-base font-medium text-slate-500">
+            Pick a date to load that day&apos;s queue (including future days). Filter by doctor to see that
+            station&apos;s patients.
+          </p>
+          {clinicId && (
+            <p className="text-xs font-medium text-slate-400">
+              Clinic ID {clinicId}
+              {isOwner && apiMembers ? ' · Staff roster from API' : isOwner ? ' · Loading members…' : ''}
+            </p>
+          )}
+        </div>
+
+        <div className="flex w-full flex-col gap-3 sm:flex-row sm:justify-end xl:w-auto xl:shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              void refreshQueueData('background');
+              if (isOwner) void loadApiMembers();
+              else void loadBookable();
+            }}
+            disabled={bgRefreshing}
+            className="inline-flex items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white px-5 py-3 text-sm font-semibold text-slate-700 shadow-sm transition-all hover:bg-slate-50 disabled:opacity-60"
+          >
+            <RefreshCw size={18} className={bgRefreshing ? 'animate-spin' : ''} />
+            {bgRefreshing ? 'Refreshing…' : 'Refresh'}
+          </button>
+          <Link
+            to="/dashboard/patients"
+            className="inline-flex items-center justify-center rounded-2xl border border-slate-200 bg-white px-5 py-3 text-sm font-semibold text-slate-700 shadow-sm transition-all hover:border-slate-300 hover:bg-slate-50 active:scale-[0.99]"
+          >
+            Patient registry
+          </Link>
+          {!isReceptionist && (
+            <Link
+              to={assignHref}
+              className="inline-flex items-center justify-center gap-2 rounded-2xl bg-[#2563eb] px-6 py-3 text-sm font-semibold text-white shadow-sm transition-all hover:bg-blue-700 active:scale-[0.99]"
+            >
+              <UserPlus size={18} strokeWidth={2} />
+              Assign patient
+            </Link>
+          )}
+        </div>
+      </header>
+
+      <div className="flex flex-col gap-3 rounded-[40px] border border-slate-100 bg-white p-5 shadow-[0_30px_90px_-20px_rgba(0,0,0,0.04)] sm:flex-row sm:items-center sm:justify-between">
+        <label className="flex flex-col gap-1 text-sm font-semibold text-slate-700">
+          <span className="text-[10px] font-black uppercase tracking-[0.35em] text-slate-400">Doctor</span>
+          <div className="relative">
+            <select
+              value={filterDoctorId}
+              onChange={(e) => setFilterDoctorId(e.target.value)}
+              className="w-full min-w-[220px] appearance-none rounded-2xl border border-slate-200 bg-slate-50 py-2.5 pl-4 pr-10 text-sm font-semibold text-slate-900 outline-none focus:border-blue-300 focus:ring-2 focus:ring-blue-100 sm:w-auto"
+            >
+              <option value="all">All doctors (aggregate)</option>
+              {doctorOptions.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name} — {d.spec}
+                </option>
+              ))}
+            </select>
+            <ChevronDown className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+          </div>
+        </label>
+        <p className="text-xs font-medium text-slate-500 sm:max-w-md sm:text-right">
+          Metrics from <code className="text-[11px]">/api/v1/queue/stats</code>. Staff from clinic members API.
+        </p>
+      </div>
+
+      <section className="overflow-hidden rounded-[40px] bg-gradient-to-br from-[#2563eb] to-[#1d4ed8] p-6 text-white shadow-[0_30px_90px_-20px_rgba(37,99,235,0.35)] md:p-8">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+          <div>
+            <h2 className="text-xl font-[900] tracking-tight md:text-2xl">Patient queue</h2>
+            <p className="mt-1 text-sm font-medium text-white/90">
+              {formatQueueDateLong(queueDate) || '—'}
+            </p>
+          </div>
+          <label className="flex w-full cursor-pointer items-center gap-2 rounded-2xl bg-white/15 px-3 py-2.5 backdrop-blur sm:w-auto">
+            <Calendar className="h-4 w-4 shrink-0 text-white" strokeWidth={2} />
+            <span className="text-[10px] font-black uppercase tracking-[0.35em] text-white/80">Queue date</span>
+            <input
+              type="date"
+              value={queueDate}
+              onChange={(e) => setQueueDate(e.target.value)}
+              className="min-w-0 flex-1 rounded-xl border-0 bg-white px-2 py-1.5 text-sm font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-white/50 sm:min-w-[10.5rem]"
+            />
+          </label>
+        </div>
+        {statsLoading ? (
+          <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-3">
+            {[1, 2, 3].map((k) => (
+              <div
+                key={k}
+                className="flex min-h-[104px] animate-pulse items-center rounded-2xl bg-white/20"
+              />
+            ))}
+          </div>
+        ) : (
+          <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="flex min-h-[104px] items-center justify-between gap-3 rounded-2xl border border-white/20 bg-white/10 px-5 py-4 backdrop-blur">
+              <div>
+                <p className="text-[10px] font-black uppercase tracking-[0.35em] text-white/75">Total</p>
+                <p className="mt-1 text-3xl font-bold tabular-nums tracking-tight">{total}</p>
+              </div>
+              <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-white/15">
+                <Users className="h-6 w-6 text-white" strokeWidth={2} />
+              </div>
+            </div>
+            <div className="flex min-h-[104px] items-center justify-between gap-3 rounded-2xl border border-white/20 bg-white/10 px-5 py-4 backdrop-blur">
+              <div>
+                <p className="text-[10px] font-black uppercase tracking-[0.35em] text-white/75">Active</p>
+                <p className="mt-1 text-3xl font-bold tabular-nums tracking-tight">{active}</p>
+              </div>
+              <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-white/15">
+                <Activity className="h-6 w-6 text-white" strokeWidth={2} />
+              </div>
+            </div>
+            <div className="flex min-h-[104px] items-center justify-between gap-3 rounded-2xl border border-white/20 bg-white/10 px-5 py-4 backdrop-blur">
+              <div>
+                <p className="text-[10px] font-black uppercase tracking-[0.35em] text-white/75">Completed</p>
+                <p className="mt-1 text-3xl font-bold tabular-nums tracking-tight">{completed}</p>
+              </div>
+              <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-white/15">
+                <CheckCircle2 className="h-6 w-6 text-white" strokeWidth={2} />
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      <section className="overflow-hidden rounded-[40px] border border-slate-100 bg-white shadow-[0_30px_90px_-20px_rgba(0,0,0,0.04)]">
+        <div className="flex items-center justify-between gap-3 border-b border-slate-100 px-6 py-4">
+          <h2 className="text-base font-bold text-slate-900">Live queue</h2>
+          <div className="flex items-center gap-2">
+            {bgRefreshing && (
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Updating…
+              </span>
+            )}
+            <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              {liveRows.length} active
+            </p>
+          </div>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[700px] text-left text-sm">
+            <thead className="border-b border-slate-100 bg-slate-50/80 text-xs font-semibold uppercase tracking-wide text-slate-500">
+              <tr>
+                <th className="px-6 py-3">Token</th>
+                <th className="px-6 py-3">Patient</th>
+                <th className="px-6 py-3">Doctor</th>
+                <th className="px-6 py-3">Slot</th>
+                <th className="px-6 py-3">Status</th>
+                <th className="px-6 py-3 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {!statsLoading && liveRows.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="px-6 py-10 text-center text-sm font-medium text-slate-500">
+                    No active tokens right now.
+                  </td>
+                </tr>
+              )}
+              {statsLoading && liveRows.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="px-6 py-10 text-center text-sm font-medium text-slate-400">
+                    Loading queue…
+                  </td>
+                </tr>
+              )}
+              {liveRows.map((row) => (
+                <tr key={row.id} className="bg-white">
+                  <td className="px-6 py-3 font-semibold text-slate-900">#{row.token_number ?? '—'}</td>
+                  <td className="px-6 py-3 font-medium text-slate-700">{row.patient_name || 'Walk-in'}</td>
+                  <td className="px-6 py-3 text-slate-600">{row.doctor_name || 'Doctor'}</td>
+                  <td className="px-6 py-3 text-slate-600">
+                    {row.slot_start_time
+                      ? `${formatTime12(row.slot_start_time)}${row.slot_end_time ? ` - ${formatTime12(row.slot_end_time)}` : ''}`
+                      : '—'}
+                  </td>
+                  <td className="px-6 py-3">
+                    <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold capitalize text-slate-700">
+                      {String(row.status || '').replace('_', ' ')}
+                    </span>
+                  </td>
+                  <td className="px-6 py-3 text-right">
+                    <div className="inline-flex flex-wrap items-center justify-end gap-2">
+                      {row.status === 'waiting' && (
+                        <button
+                          type="button"
+                          disabled={actionBusyId === row.id}
+                          onClick={() => {
+                            void runStatus(row.id, 'arrived');
+                          }}
+                          className="rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                        >
+                          Arrived
+                        </button>
+                      )}
+                      {canCancel(row.status) && (
+                        <button
+                          type="button"
+                          disabled={actionBusyId === row.id}
+                          onClick={() => {
+                            void runCancel(row.id);
+                          }}
+                          className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                        >
+                          Cancel
+                        </button>
+                      )}
+                      {canShift(row.status) && (
+                        <button
+                          type="button"
+                          disabled={actionBusyId === row.id}
+                          onClick={() => {
+                            void runShift(row.id);
+                          }}
+                          className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                        >
+                          Shift token
+                        </button>
+                      )}
+                      {canStart(row.status) && (
+                        <button
+                          type="button"
+                          disabled={actionBusyId === row.id}
+                          onClick={() => {
+                            void runStatus(row.id, 'in_consultation');
+                          }}
+                          className="rounded-xl bg-[#2563eb] px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                        >
+                          Start consultation
+                        </button>
+                      )}
+                      {canEnd(row.status) && (
+                        <button
+                          type="button"
+                          disabled={actionBusyId === row.id}
+                          onClick={() => {
+                            void runStatus(row.id, 'completed');
+                          }}
+                          className="rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                        >
+                          End consultation
+                        </button>
+                      )}
+                      {!canCancel(row.status) && !canShift(row.status) && !canStart(row.status) && !canEnd(row.status) && (
+                        <span className="text-xs font-medium text-slate-400">—</span>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {isUuid(filterDoctorId) && (
+        <section className="overflow-hidden rounded-[40px] border border-slate-100 bg-white shadow-[0_30px_90px_-20px_rgba(0,0,0,0.04)]">
+          <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4">
+            <h2 className="text-base font-bold text-slate-900">{slotIntervalLabel} slot grid</h2>
+            <p className="text-xs font-medium text-slate-500">
+              Grid follows doctor slot duration from schedule
+            </p>
+          </div>
+          <div className="p-6">
+            {slotBoardLoading ? (
+              <p className="text-sm text-slate-500">Loading slot grid…</p>
+            ) : slotBoard.length === 0 ? (
+              <p className="text-sm text-slate-500">No slots configured for this doctor/date.</p>
+            ) : (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {slotBoard.map((slot) => {
+                  const row = tokenBySlotId.get(String(slot.id));
+                  const occupied = !!row;
+                  return (
+                    <div
+                      key={slot.id}
+                      className={`rounded-2xl border px-4 py-3 ${
+                        occupied ? 'border-blue-200 bg-blue-50' : 'border-emerald-200 bg-emerald-50'
+                      }`}
+                    >
+                      <p className="text-xs font-semibold text-slate-500">
+                        {formatTime12(slot.start_time)} - {formatTime12(slot.end_time)}
+                      </p>
+                      {occupied ? (
+                        <>
+                          <p className="mt-1 text-sm font-bold text-slate-900">Token #{row.token_number}</p>
+                          <p className="text-xs text-slate-600">{row.patient_name || 'Walk-in'}</p>
+                          <p className="text-[11px] font-medium capitalize text-slate-500">
+                            {String(row.status || '').replace('_', ' ')}
+                          </p>
+                        </>
+                      ) : (
+                        <>
+                          <p className="mt-1 text-sm font-bold text-emerald-700">Available Slot</p>
+                          <p className="text-xs text-emerald-600">Token will map by slot time.</p>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {isReceptionist && (
+        <p className="text-center text-xs text-slate-400">
+          Reception view: manage tokens above; doctors add patients from their workstation.
+        </p>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,56 @@
+{
+  "expo": {
+    "name": "sec",
+    "slug": "sec",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/public/Sehatnxtlogo.png",
+    "splash": {
+      "image": "./assets/public/Sehatnxtlogo.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#ffffff"
+    },
+    "scheme": "sec",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "Sehat Nxt uses your location to show nearby doctors and directions.",
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        }
+      }
+    },
+    "android": {
+      "usesCleartextTraffic": true,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/public/Sehatnxtlogo.png",
+        "backgroundColor": "#ffffff"
+      },
+      "config": {
+        "googleMaps": {
+          "apiKey": "AIzaSyCQku6wYz_lz0wpof_1MrWmOB3gBTafwQ0"
+        }
+      },
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION"
+      ],
+      "package": "com.anonymous.sec"
+    },
+    "web": {
+      "favicon": "./assets/public/Sehatnxtlogo.png"
+    },
+    "plugins": [
+      "expo-font",
+      "expo-web-browser",
+      [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "SehatNxt uses your location to show nearby doctors and directions.",
+          "locationWhenInUsePermission": "SehatNxt uses your location to show nearby doctors and directions."
+        }
+      ]
+    ]
+  }
+}
