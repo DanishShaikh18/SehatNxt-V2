@@ -69,7 +69,8 @@ origins = [
     "https://sehatnxt-app.vercel.app",  # Doctor Web App (Vercel)
     "https://sehatnxt.com",             # Main Domain
     "https://api.sehatnxt.com",
-    "https://app.sehatnxt.com",         # User / app domain (safe to add; does not remove other origins)
+    "https://app.sehatnxt.com", 
+    "https://www.sehatnxt.com",        # User / app domain (safe to add; does not remove other origins)
 ]
 
 app.add_middleware(

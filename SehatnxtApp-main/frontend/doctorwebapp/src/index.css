@@ -3,8 +3,12 @@
 @tailwind utilities;
 
 @layer base {
+  html {
+    -webkit-tap-highlight-color: transparent;
+  }
   body {
     margin: 0;
+    touch-action: manipulation;
     @apply bg-[#F9FAFB] font-jakarta antialiased text-slate-950;
   }
 }

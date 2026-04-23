@@ -67,10 +67,12 @@ const Footer = () => {
 
             {/* 3. NAVIGATION LINKS & COPYRIGHT (Centered Below) */}
             <div className="max-w-7xl mx-auto mt-12 pt-8 border-t border-slate-50 flex flex-col items-center gap-6">
-                <nav className="flex flex-row items-center gap-8 text-[16px] font-bold text-slate-500">
-                    <button onClick={() => navigate('/terms')} className="hover:text-slate-900 transition-colors">Terms of Service</button>
-                    <div className="w-1.5 h-1.5 rounded-full bg-slate-300" />
-                    <button onClick={() => navigate('/privacy')} className="hover:text-slate-900 transition-colors">Privacy Policy</button>
+                <nav className="flex flex-wrap flex-row items-center justify-center gap-x-6 gap-y-3 text-[16px] font-bold text-slate-500">
+                    <button type="button" onClick={() => navigate('/terms')} className="hover:text-slate-900 transition-colors">Terms of Service</button>
+                    <div className="hidden sm:block w-1.5 h-1.5 rounded-full bg-slate-300" aria-hidden />
+                    <button type="button" onClick={() => navigate('/help')} className="hover:text-slate-900 transition-colors">Help &amp; Support</button>
+                    <div className="hidden sm:block w-1.5 h-1.5 rounded-full bg-slate-300" aria-hidden />
+                    <button type="button" onClick={() => navigate('/privacy')} className="hover:text-slate-900 transition-colors">Privacy Policy</button>
                 </nav>
                 <div className="text-center text-[14px] font-medium text-slate-400">
                     <p>© 2026 SehatNxt. All rights reserved.</p>

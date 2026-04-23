@@ -12,6 +12,28 @@ const statusLabel = (s) => {
   return labels[s] || 'Upcoming';
 };
 
+const recentStatusClasses = (status) => {
+  switch (status) {
+    case 'waiting':
+      return 'bg-slate-100 text-slate-500';
+    case 'arrived':
+      return 'bg-orange-50 text-orange-600';
+    case 'in_consultation':
+      return 'bg-green-50 text-green-600';
+    case 'completed':
+      return 'bg-slate-900 text-white';
+    default:
+      return 'bg-slate-100 text-slate-500';
+  }
+};
+
+const formatQueueDate = (raw) => {
+  if (!raw) return '';
+  const d = new Date(`${raw}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'short' });
+};
+
 const deriveCurrentServing = (tokens) => {
   const active = tokens.find(t => t.status === 'in_consultation') || 
                  tokens.filter(t => t.status === 'arrived').sort((a,b) => a.token_number - b.token_number)[0];
@@ -88,7 +110,19 @@ const LiveTrackingScreen = () => {
   const currentServing = useMemo(() => deriveCurrentServing(tokens), [tokens]);
   const sorted = useMemo(() => [...tokens].sort((a, b) => a.token_number - b.token_number), [tokens]);
   const myTokenNumber = ctx?.myTokenNumber ?? 0;
-  const recentUpdates = useMemo(() => [...tokens].sort((a,b) => b.token_number - a.token_number).slice(0, 5), [tokens]);
+  const myTokenRow = useMemo(
+    () => sorted.find((t) => Number(t.token_number) === Number(myTokenNumber)) ?? null,
+    [sorted, myTokenNumber],
+  );
+  const myAppointmentTime = myTokenRow?.appointment_time || myTokenRow?.slot_start_time || '—';
+  const queueDateLabel = formatQueueDate(ctx?.queueDate);
+  const statusHeadline = myTokenRow?.status
+    ? statusLabel(myTokenRow.status)
+    : 'Waiting for queue to start';
+  const recentUpdates = useMemo(
+    () => [...tokens].sort((a, b) => a.token_number - b.token_number).slice(0, 5),
+    [tokens],
+  );
 
   if (loadingCtx) return <div className="h-screen flex items-center justify-center"><Loader2 className="animate-spin text-blue-500" size={40} /></div>;
 
@@ -127,14 +161,14 @@ const LiveTrackingScreen = () => {
                 <div className="mt-10 flex flex-col gap-1">
                   <div className="flex items-center gap-3">
                     <Clock size={20} className="text-white/80" strokeWidth={3} />
-                    <span className="text-2xl font-black tracking-tight">9:15 AM</span>
+                    <span className="text-2xl font-black tracking-tight">{myAppointmentTime}</span>
                   </div>
-                  <p className="text-sm font-bold text-white/70 tracking-wide uppercase opacity-80">Thursday, 23 Apr</p>
+                  <p className="text-sm font-bold text-white/70 tracking-wide uppercase opacity-80">{queueDateLabel || 'Queue date'}</p>
                 </div>
 
                 <div className="bg-white/15 px-6 py-4 rounded-2xl mt-8 border border-white/10 backdrop-blur-md">
                   <span className="text-base font-black text-white tracking-tight leading-tight block uppercase">
-                    Waiting for queue to start
+                    {statusHeadline}
                   </span>
                 </div>
               </div>
@@ -197,7 +231,7 @@ const LiveTrackingScreen = () => {
                    {recentUpdates.map(u => (
                      <div key={u.id} className="flex items-center justify-between group">
                        <span className="text-sm font-black text-slate-800 tracking-tight">#{u.token_number}</span>
-                       <span className={`text-[9px] font-black uppercase tracking-tight px-3 py-1.5 rounded-lg ${u.status === 'completed' ? 'bg-slate-100 text-slate-400' : 'bg-green-50 text-green-500'}`}>
+                      <span className={`text-[9px] font-black uppercase tracking-tight px-3 py-1.5 rounded-lg ${recentStatusClasses(u.status)}`}>
                          {statusLabel(u.status)}
                        </span>
                      </div>

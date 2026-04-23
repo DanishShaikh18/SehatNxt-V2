@@ -23,6 +23,7 @@ import PaymentScreen from '../screens/PaymentScreen';
 import LiveTrackingScreen from '../screens/LiveTrackingScreen';
 import TermsScreen from '../screens/TermsScreen';
 import PrivacyPolicyScreen from '../screens/PrivacyPolicyScreen';
+import HelpSupportScreen from '../screens/HelpandSupport';
 
 // 🔹 1. CORRECTED TYPE DEFINITION
 export type RootStackParamList = {
@@ -71,6 +72,7 @@ export type RootStackParamList = {
   LabTest: undefined;
   Terms: undefined;
   PrivacyPolicy: undefined;
+  HelpSupport: undefined;
 };
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
@@ -124,6 +126,7 @@ export default function RootNavigator() {
         <Stack.Screen name="LabTest" component={LabTestScreen} />
         <Stack.Screen name="Terms" component={TermsScreen} />
         <Stack.Screen name="PrivacyPolicy" component={PrivacyPolicyScreen} />
+        <Stack.Screen name="HelpSupport" component={HelpSupportScreen} />
       </Stack.Navigator>
     </NavigationContainer>
   );
