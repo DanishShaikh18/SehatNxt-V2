@@ -6,7 +6,6 @@ import { friendlyAuthErrorMessage, isAxiosNetworkError } from '../../services/ap
 
 import SehatLogo from "../../assets/public/Sehatnxtlogo.png";
 
-import SehatLogo from '../../assets/public/Sehatnxtlogo.png';
 import AuthLegalNotice from '../../components/AuthLegalNotice';
 
 const GoogleIcon = () => (
