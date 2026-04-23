@@ -3,12 +3,11 @@ import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { Mail, Lock, Eye, EyeOff } from 'lucide-react';
 import { friendlyAuthErrorMessage, isAxiosNetworkError } from '../../services/api';
-<<<<<<< HEAD
+
 import SehatLogo from "../../assets/public/Sehatnxtlogo.png";
-=======
+
 import SehatLogo from '../../assets/public/Sehatnxtlogo.png';
 import AuthLegalNotice from '../../components/AuthLegalNotice';
->>>>>>> testing-fix
 
 const GoogleIcon = () => (
   <svg width="22" height="22" viewBox="0 0 24 24">
