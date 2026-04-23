@@ -5,8 +5,6 @@ import { User, Phone, ArrowRight, Smartphone, Loader2 } from 'lucide-react';
 
 import SehatLogo from "../../assets/public/Sehatnxtlogo.png";
 
-import SehatLogo from '../../assets/public/Sehatnxtlogo.png';
-
 
 const CompleteProfileScreen = () => {
   const navigate = useNavigate();
