@@ -32,7 +32,6 @@ from app.core.exceptions import (
     UserNotFoundError,
     WalkInSlotRequiredOnBreakDayError,
 )
-from app.models.appointment import Appointment
 from app.models.clinic import Clinic
 from app.models.profile import Profile
 from app.models.queue import BookingType, QueueToken, TokenStatus
@@ -300,47 +299,6 @@ async def add_walkin_token(
 # ──────────────────── Status transitions ────────────────────
 
 
-async def _sync_appointment_for_completed_token(
-    db: AsyncSession,
-    token: QueueToken,
-    *,
-    is_follow_up: bool,
-    follow_up_date: date | None,
-    follow_up_instructions: str | None,
-    completed_at: datetime,
-) -> None:
-    """Upsert ``appointments`` row for this completed token (``queue_token_id`` unique when set)."""
-    r = await db.execute(select(Appointment).where(Appointment.queue_token_id == token.id).limit(1))
-    appt = r.scalar_one_or_none()
-    ins = (follow_up_instructions or "").strip() if follow_up_instructions else None
-    if ins == "":
-        ins = None
-    if appt is None:
-        appt = Appointment(
-            clinic_id=token.clinic_id,
-            doctor_id=token.doctor_id,
-            patient_id=token.patient_id,
-            appointment_date=token.date,
-            status="completed",
-            is_follow_up=is_follow_up,
-            completed_at=completed_at,
-            follow_up_date=follow_up_date if is_follow_up else None,
-            follow_up_instructions=ins if is_follow_up else None,
-            queue_token_id=token.id,
-        )
-        db.add(appt)
-    else:
-        appt.status = "completed"
-        appt.is_follow_up = is_follow_up
-        appt.completed_at = completed_at
-        appt.follow_up_date = follow_up_date if is_follow_up else None
-        appt.follow_up_instructions = ins if is_follow_up else None
-        appt.queue_token_id = token.id
-        if token.patient_id is not None:
-            appt.patient_id = token.patient_id
-    await db.flush()
-
-
 async def update_token_status(
     db: AsyncSession,
     redis: aioredis.Redis,
@@ -402,22 +360,6 @@ async def update_token_status(
             token.follow_up_instructions = None
 
     await db.flush()
-
-    if new_status == TokenStatus.completed:
-        fu_final = bool(token.is_follow_up)
-        try:
-            await _sync_appointment_for_completed_token(
-                db,
-                token,
-                is_follow_up=fu_final,
-                follow_up_date=token.follow_up_date,
-                follow_up_instructions=token.follow_up_instructions,
-                completed_at=now,
-            )
-            await db.flush()
-        except ProgrammingError:
-            # Older DB without appointment follow-up columns — token state still saved
-            pass
 
     avg_time = await _get_avg_time(db, token.doctor_id)
     token_data = _token_to_dict(token, avg_time)
