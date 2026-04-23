@@ -63,10 +63,7 @@ app = FastAPI(
 # ──────────────────── CORS CONFIGURATION ────────────────────
 # Optimized for DigitalOcean + Vercel Production
 origins = [
-    "http://localhost:5173",            # Local Vite
-    "http://localhost:3000",            # userwebapp local dev
-    "http://localhost:3001",            # userwebapp alt local port
-    "http://localhost:8081",            # Expo/Mobile Dev
+    "https://www.sehatnxt.com",          # Expo/Mobile Dev
     "https://sehatnxt-app.vercel.app",  # Doctor Web App (Vercel)
     "https://sehatnxt.com",             # Main Domain
     "https://api.sehatnxt.com",
