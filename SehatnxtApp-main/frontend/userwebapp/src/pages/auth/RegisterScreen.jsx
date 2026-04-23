@@ -3,7 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { Mail, Lock, Eye, EyeOff, User, Phone, Loader2, Smartphone } from 'lucide-react';
 import { friendlyAuthErrorMessage, isAxiosNetworkError } from '../../services/api';
-import SehatLogo from '../../assets/public/sehatnxtlogo.png';
+// 's' ko 'S' se replace karein (Exactly match with filename in assets)
+import SehatLogo from "../../assets/public/Sehatnxtlogo.png";
 
 const RegisterScreen = () => {
   const navigate = useNavigate();
