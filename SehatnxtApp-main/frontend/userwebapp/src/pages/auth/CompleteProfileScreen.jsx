@@ -2,11 +2,11 @@ import React, { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { User, Phone, ArrowRight, Smartphone, Loader2 } from 'lucide-react';
-<<<<<<< HEAD
+
 import SehatLogo from "../../assets/public/Sehatnxtlogo.png";
-=======
+
 import SehatLogo from '../../assets/public/Sehatnxtlogo.png';
->>>>>>> testing-fix
+
 
 const CompleteProfileScreen = () => {
   const navigate = useNavigate();
