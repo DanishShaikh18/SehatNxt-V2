@@ -6,6 +6,7 @@ import { friendlyAuthErrorMessage, isAxiosNetworkError } from '../../services/ap
 // 's' ko 'S' se replace karein (Exactly match with filename in assets)
 import SehatLogo from "../../assets/public/Sehatnxtlogo.png";
 import AuthLegalNotice from '../../components/AuthLegalNotice';
+import { SEHAT_NXT_APK_URL } from '../../constants/appDownload';
 
 const RegisterScreen = () => {
   const navigate = useNavigate();
@@ -226,7 +227,14 @@ const RegisterScreen = () => {
               <p className="text-slate-500 text-xs">Faster access</p>
             </div>
           </div>
-          <button className="text-[#4F8CFF] font-black text-sm hover:underline">Download</button>
+          <a
+            href={SEHAT_NXT_APK_URL}
+            target="_blank"
+            rel="noreferrer"
+            className="text-[#4F8CFF] font-black text-sm hover:underline"
+          >
+            Download
+          </a>
         </div>
 
       </div>

@@ -2,10 +2,10 @@ import React from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Linkedin, Instagram, Youtube, Smartphone } from 'lucide-react';
 import logo from '../assets/public/Sehatnxtlogo.png';
+import { SEHAT_NXT_APK_URL } from '../constants/appDownload';
 
 const Footer = () => {
     const navigate = useNavigate();
-    const appUrl = 'https://expo.dev/artifacts/eas/jm4rd4XgBMwRe1QWPbnYZz.apk';
 
     return (
         <footer className="bg-white border-t border-slate-100 py-16 px-6 w-full">
@@ -54,7 +54,7 @@ const Footer = () => {
                         </div>
                     </div>
                     <a
-                        href={appUrl}
+                        href={SEHAT_NXT_APK_URL}
                         target="_blank"
                         rel="noreferrer"
                         className="inline-flex items-center justify-center gap-2 rounded-full bg-slate-900 px-7 py-3 text-sm font-black uppercase tracking-wide text-white shadow-sm transition-transform duration-200 hover:scale-[1.03] hover:bg-slate-800"

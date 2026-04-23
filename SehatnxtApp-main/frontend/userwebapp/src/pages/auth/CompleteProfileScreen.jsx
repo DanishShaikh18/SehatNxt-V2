@@ -2,11 +2,8 @@ import React, { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { User, Phone, ArrowRight, Smartphone, Loader2 } from 'lucide-react';
-<<<<<<< HEAD
-import SehatLogo from "../../assets/public/Sehatnxtlogo.png";
-=======
 import SehatLogo from '../../assets/public/Sehatnxtlogo.png';
->>>>>>> testing-fix
+import { SEHAT_NXT_APK_URL } from '../../constants/appDownload';
 
 const CompleteProfileScreen = () => {
   const navigate = useNavigate();
@@ -128,7 +125,14 @@ const CompleteProfileScreen = () => {
               <p className="text-slate-500 text-xs">For offline records</p>
             </div>
           </div>
-          <button className="text-[#4F8CFF] font-black text-sm hover:underline">Get</button>
+          <a
+            href={SEHAT_NXT_APK_URL}
+            target="_blank"
+            rel="noreferrer"
+            className="text-[#4F8CFF] font-black text-sm hover:underline"
+          >
+            Get
+          </a>
         </div>
 
       </div>

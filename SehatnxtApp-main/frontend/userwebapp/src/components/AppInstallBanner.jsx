@@ -1,8 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import sehatLogo from '../../assets/public/sehatnxtt_icon.png';
-
-const APK_URL = 'https://expo.dev/artifacts/eas/jm4rd4XgBMwRe1QWPbnYZz.apk';
+import { SEHAT_NXT_APK_URL } from '../constants/appDownload';
 // Versioned key so refined banner appears again for users who dismissed older design.
 const DISMISS_KEY = 'sehatnxt_app_install_banner_dismissed_v3';
 
@@ -28,7 +27,7 @@ export default function AppInstallBanner() {
           Experience 2x Faster Booking — Get the App
         </p>
         <a
-          href={APK_URL}
+          href={SEHAT_NXT_APK_URL}
           target="_blank"
           rel="noreferrer"
           className="rounded-xl bg-white px-4 py-2 text-xs font-black uppercase tracking-wide text-[#11254d] hover:bg-blue-50"
