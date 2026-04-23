@@ -8,6 +8,7 @@ import {
   RefreshCw,
   ChevronDown,
   Calendar,
+  Bell,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getAccessToken } from '@/services/api';
@@ -26,6 +27,8 @@ import {
   fetchClinicMembers,
   fetchClinicStats,
   fetchClinicQueueLive,
+  fetchClinicQueueCompleted,
+  fetchCompletedQueueByDoctorQueues,
   fetchBookableDoctors,
   fetchAvailableSlots,
   patchTokenStatus,
@@ -33,6 +36,7 @@ import {
   reorderQueueToken,
   deleteToken,
 } from '@/services/clinicApi';
+import EndConsultationSplit from '@/components/queue/EndConsultationSplit';
 import { todayIsoLocal } from '@/lib/queueMetrics';
 import {
   useQueueManagementCache,
@@ -73,6 +77,12 @@ function isUuid(id) {
   return typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id);
 }
 
+/** API / DB may return boolean or legacy string; treat only clear truthy as follow-up. */
+function rowIsFollowUp(row) {
+  const v = row?.is_follow_up;
+  return v === true || v === 'true' || v === 't' || v === 1 || v === '1';
+}
+
 export default function QueueManagement() {
   const { isDoctor, isOwner, isReceptionist } = useUserRole();
   const cache = useQueueManagementCache();
@@ -92,6 +102,8 @@ export default function QueueManagement() {
   const [bgRefreshing, setBgRefreshing] = useState(false);
   const [actionBusyId, setActionBusyId] = useState(null);
   const [queueDate, setQueueDate] = useState(() => todayIsoLocal());
+  const [completedRows, setCompletedRows] = useState([]);
+  const [showFollowUpOnly, setShowFollowUpOnly] = useState(false);
 
   /** Stable string id so in-memory + session caches match before/after `/auth/me`. */
   const clinicId = useMemo(() => {
@@ -103,8 +115,10 @@ export default function QueueManagement() {
 
   const doctorListNavKey = clinicId ? pageNavKeys.queueClinicDoctorLists(clinicId) : null;
 
+  const canReadClinicRoster = isOwner || isReceptionist;
+
   const loadApiMembers = useCallback(async () => {
-    if (!clinicId || !getAccessToken() || !isOwner) return;
+    if (!clinicId || !getAccessToken() || !canReadClinicRoster) return;
     const cached = readPageNavCache(doctorListNavKey);
     if (cached?.apiMembers?.doctors?.length) {
       setApiMembers(cached.apiMembers);
@@ -116,10 +130,10 @@ export default function QueueManagement() {
     } catch {
       toast.error('Could not load clinic members');
     }
-  }, [clinicId, isOwner, doctorListNavKey]);
+  }, [clinicId, canReadClinicRoster, doctorListNavKey]);
 
   const loadBookable = useCallback(async () => {
-    if (!clinicId || !getAccessToken() || isOwner) return;
+    if (!clinicId || !getAccessToken() || canReadClinicRoster) return;
     const cached = readPageNavCache(doctorListNavKey);
     if (Array.isArray(cached?.bookableDoctors) && cached.bookableDoctors.length) {
       setBookableDoctors(cached.bookableDoctors);
@@ -135,6 +149,24 @@ export default function QueueManagement() {
       }
     }
   }, [clinicId, isOwner, doctorListNavKey]);
+
+  const doctorOptions = useMemo(() => {
+    if (isOwner && apiMembers?.doctors?.length) {
+      return apiMembers.doctors.map((d) => ({
+        id: d.id,
+        name: d.name,
+        spec: d.role || d.specialization || 'Doctor',
+      }));
+    }
+    if (bookableDoctors.length) {
+      return bookableDoctors.map((d) => ({
+        id: d.id,
+        name: d.full_name || d.name,
+        spec: d.specialization || 'Doctor',
+      }));
+    }
+    return [];
+  }, [apiMembers, bookableDoctors, isOwner]);
 
   const refreshQueueData = useCallback(
     async (mode = 'foreground') => {
@@ -167,6 +199,7 @@ export default function QueueManagement() {
         } else {
           if (!signal.aborted) setStatsLoading(false);
           if (!signal.aborted) setBgRefreshing(false);
+          setCompletedRows([]);
           return;
         }
         const rowsPromise = fetchClinicQueueLive(clinicId, {
@@ -177,8 +210,58 @@ export default function QueueManagement() {
         const [statsData, rows] = await Promise.all([statsPromise, rowsPromise]);
         if (signal.aborted) return;
         const list = Array.isArray(rows) ? rows : [];
+
+        let doneList = [];
+        try {
+          doneList = await fetchClinicQueueCompleted(clinicId, {
+            queueDate,
+            doctorId: filterDoctorId === 'all' ? undefined : filterDoctorId,
+            followUpOnly: showFollowUpOnly,
+            signal,
+          });
+        } catch (err) {
+          if (!isAbortError(err) && !signal.aborted) {
+            console.warn('[QueueManagement] /queue/completed failed:', err);
+          }
+        }
+        if (!Array.isArray(doneList)) doneList = [];
+
+        const completedCount = Number(statsData?.completed ?? 0);
+        const needDoctorQueueFallback =
+          !signal.aborted &&
+          doneList.length === 0 &&
+          completedCount > 0 &&
+          (() => {
+            if (filterDoctorId === 'all') {
+              return doctorOptions.some((d) => isUuid(d.id));
+            }
+            return isUuid(filterDoctorId);
+          })();
+
+        if (needDoctorQueueFallback) {
+          const doctorIds =
+            filterDoctorId === 'all'
+              ? doctorOptions.map((d) => d.id).filter((id) => isUuid(id))
+              : [filterDoctorId];
+          try {
+            let merged = await fetchCompletedQueueByDoctorQueues(queueDate, doctorIds, { signal });
+            if (filterDoctorId !== 'all') {
+              merged = merged.filter((t) => String(t.doctor_id) === String(filterDoctorId));
+            }
+            if (showFollowUpOnly) {
+              merged = merged.filter((r) => rowIsFollowUp(r));
+            }
+            doneList = merged;
+          } catch (err) {
+            if (!isAbortError(err) && !signal.aborted) {
+              console.warn('[QueueManagement] completed fallback (per-doctor queues) failed:', err);
+            }
+          }
+        }
+
         setQueueStats(statsData);
         setLiveRows(list);
+        setCompletedRows(doneList);
         cache.set(key, statsData, list);
         writePageNavCache(pageNavKeys.queueManagement(String(clinicId), queueDate, filterDoctorId), {
           stats: statsData,
@@ -201,7 +284,7 @@ export default function QueueManagement() {
         }
       }
     },
-    [clinicId, queueDate, filterDoctorId, cache],
+    [clinicId, queueDate, filterDoctorId, showFollowUpOnly, doctorOptions, cache],
   );
 
   useEffect(() => {
@@ -264,12 +347,12 @@ export default function QueueManagement() {
   }, [refreshQueueData]);
 
   useEffect(() => {
-    if (isOwner && clinicId) {
+    if (canReadClinicRoster && clinicId) {
       void loadApiMembers();
     } else if (clinicId) {
       void loadBookable();
     }
-  }, [isOwner, clinicId, loadApiMembers, loadBookable]);
+  }, [canReadClinicRoster, clinicId, loadApiMembers, loadBookable]);
 
   useEffect(() => {
     return () => {
@@ -309,24 +392,6 @@ export default function QueueManagement() {
     return <DoctorDashboard />;
   }
 
-  const doctorOptions = useMemo(() => {
-    if (isOwner && apiMembers?.doctors?.length) {
-      return apiMembers.doctors.map((d) => ({
-        id: d.id,
-        name: d.name,
-        spec: d.role || d.specialization || 'Doctor',
-      }));
-    }
-    if (bookableDoctors.length) {
-      return bookableDoctors.map((d) => ({
-        id: d.id,
-        name: d.full_name || d.name,
-        spec: d.specialization || 'Doctor',
-      }));
-    }
-    return [];
-  }, [apiMembers, bookableDoctors, isOwner]);
-
   const assignHref = isUuidString(filterDoctorId)
     ? `/dashboard/queue/assign?doctorId=${encodeURIComponent(filterDoctorId)}`
     : '/dashboard/queue/assign';
@@ -334,10 +399,15 @@ export default function QueueManagement() {
   const total = queueStats?.total ?? 0;
   const active = queueStats?.active ?? 0;
   const completed = queueStats?.completed ?? 0;
+  const pendingFromCompletedTable = completedRows.filter((r) => rowIsFollowUp(r)).length;
+  const pendingFollowUps = Math.max(
+    queueStats?.pending_follow_ups ?? 0,
+    pendingFromCompletedTable,
+  );
   const canCancel = (status) => status === 'waiting' || status === 'arrived';
   const canShift = (status) => status === 'waiting' || status === 'arrived';
-  const canStart = (status) => status === 'arrived' && !isReceptionist;
-  const canEnd = (status) => status === 'in_consultation' && !isReceptionist;
+  const canStart = (status) => status === 'arrived';
+  const canEnd = (status) => status === 'in_consultation';
   const tokenBySlotId = useMemo(() => {
     const map = new Map();
     for (const row of liveRows) {
@@ -374,7 +444,8 @@ export default function QueueManagement() {
     [],
   );
 
-  const runStatus = async (tokenId, status) => {
+  const runStatus = async (tokenId, status, completionExtras = undefined, opts = {}) => {
+    const { rethrowError = false } = opts;
     if (status === 'arrived') {
       const prevLiveRows = liveRows.map((r) => ({ ...r }));
       setLiveRows((rows) =>
@@ -386,24 +457,23 @@ export default function QueueManagement() {
         ROW_ACTION_BUSY_MAX_MS,
       );
 
-      void (async () => {
-        try {
-          await patchTokenStatus(tokenId, status);
-          releaseRowActionBusy(tokenId);
-          window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-          void refreshQueueData('background');
-          toast.success('Token updated');
-        } catch (err) {
-          releaseRowActionBusy(tokenId);
-          setLiveRows(prevLiveRows);
-          toast.error(
-            getApiErrorDetail(
-              err,
-              'Failed to mark arrival. Please check backend connection.',
-            ),
-          );
-        }
-      })();
+      try {
+        await patchTokenStatus(tokenId, status);
+        releaseRowActionBusy(tokenId);
+        window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+        void refreshQueueData('background');
+        toast.success('Token updated');
+      } catch (err) {
+        releaseRowActionBusy(tokenId);
+        setLiveRows(prevLiveRows);
+        if (rethrowError) throw err;
+        toast.error(
+          getApiErrorDetail(
+            err,
+            'Failed to mark arrival. Please check backend connection.',
+          ),
+        );
+      }
       return;
     }
 
@@ -423,19 +493,31 @@ export default function QueueManagement() {
         () => releaseRowActionBusy(tokenId),
         ROW_ACTION_BUSY_MAX_MS,
       );
-      void (async () => {
-        try {
-          await patchTokenStatus(tokenId, status);
-          releaseRowActionBusy(tokenId);
-          window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-          void refreshQueueData('background');
-          toast.success('Token updated');
-        } catch (err) {
-          releaseRowActionBusy(tokenId);
-          setLiveRows(prevLiveRows);
-          toast.error(getApiErrorDetail(err, 'Could not update token'));
-        }
-      })();
+      const completionBody =
+        status === 'completed'
+          ? {
+              is_follow_up: false,
+              ...(completionExtras && typeof completionExtras === 'object' && !Array.isArray(completionExtras)
+                ? completionExtras
+                : {}),
+            }
+          : undefined;
+      try {
+        await patchTokenStatus(
+          tokenId,
+          status,
+          status === 'completed' ? completionBody : undefined,
+        );
+        releaseRowActionBusy(tokenId);
+        window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+        void refreshQueueData('background');
+        toast.success('Token updated');
+      } catch (err) {
+        releaseRowActionBusy(tokenId);
+        setLiveRows(prevLiveRows);
+        if (rethrowError) throw err;
+        toast.error(getApiErrorDetail(err, 'Could not update token'));
+      }
       return;
     }
 
@@ -500,7 +582,11 @@ export default function QueueManagement() {
           {clinicId && (
             <p className="text-xs font-medium text-slate-400">
               Clinic ID {clinicId}
-              {isOwner && apiMembers ? ' · Staff roster from API' : isOwner ? ' · Loading members…' : ''}
+              {canReadClinicRoster && apiMembers
+                ? ' · Staff roster from API'
+                : canReadClinicRoster
+                  ? ' · Loading members…'
+                  : ''}
             </p>
           )}
         </div>
@@ -510,7 +596,7 @@ export default function QueueManagement() {
             type="button"
             onClick={() => {
               void refreshQueueData('background');
-              if (isOwner) void loadApiMembers();
+              if (canReadClinicRoster) void loadApiMembers();
               else void loadBookable();
             }}
             disabled={bgRefreshing}
@@ -525,15 +611,13 @@ export default function QueueManagement() {
           >
             Patient registry
           </Link>
-          {!isReceptionist && (
-            <Link
-              to={assignHref}
-              className="inline-flex items-center justify-center gap-2 rounded-2xl bg-[#2563eb] px-6 py-3 text-sm font-semibold text-white shadow-sm transition-all hover:bg-blue-700 active:scale-[0.99]"
-            >
-              <UserPlus size={18} strokeWidth={2} />
-              Assign patient
-            </Link>
-          )}
+          <Link
+            to={assignHref}
+            className="inline-flex items-center justify-center gap-2 rounded-2xl bg-[#2563eb] px-6 py-3 text-sm font-semibold text-white shadow-sm transition-all hover:bg-blue-700 active:scale-[0.99]"
+          >
+            <UserPlus size={18} strokeWidth={2} />
+            Assign patient
+          </Link>
         </div>
       </header>
 
@@ -581,8 +665,8 @@ export default function QueueManagement() {
           </label>
         </div>
         {statsLoading ? (
-          <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-3">
-            {[1, 2, 3].map((k) => (
+          <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {[1, 2, 3, 4].map((k) => (
               <div
                 key={k}
                 className="flex min-h-[104px] animate-pulse items-center rounded-2xl bg-white/20"
@@ -590,7 +674,7 @@ export default function QueueManagement() {
             ))}
           </div>
         ) : (
-          <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <div className="flex min-h-[104px] items-center justify-between gap-3 rounded-2xl border border-white/20 bg-white/10 px-5 py-4 backdrop-blur">
               <div>
                 <p className="text-[10px] font-black uppercase tracking-[0.35em] text-white/75">Total</p>
@@ -616,6 +700,15 @@ export default function QueueManagement() {
               </div>
               <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-white/15">
                 <CheckCircle2 className="h-6 w-6 text-white" strokeWidth={2} />
+              </div>
+            </div>
+            <div className="flex min-h-[104px] items-center justify-between gap-3 rounded-2xl border border-cyan-300/30 bg-white/10 px-5 py-4 backdrop-blur">
+              <div>
+                <p className="text-[10px] font-black uppercase tracking-[0.35em] text-cyan-100">Pending follow-ups</p>
+                <p className="mt-1 text-3xl font-bold tabular-nums tracking-tight">{pendingFollowUps}</p>
+              </div>
+              <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-cyan-400/25">
+                <Bell className="h-6 w-6 text-white" strokeWidth={2} />
               </div>
             </div>
           </div>
@@ -666,7 +759,16 @@ export default function QueueManagement() {
               {liveRows.map((row) => (
                 <tr key={row.id} className="bg-white">
                   <td className="px-6 py-3 font-semibold text-slate-900">#{row.token_number ?? '—'}</td>
-                  <td className="px-6 py-3 font-medium text-slate-700">{row.patient_name || 'Walk-in'}</td>
+                  <td className="px-6 py-3 font-medium text-slate-700">
+                    <span className="inline-flex flex-wrap items-center gap-2">
+                      {row.patient_name || 'Walk-in'}
+                      {rowIsFollowUp(row) ? (
+                        <span className="bg-blue-100 text-blue-600 text-[10px] font-black rounded-md px-2 py-0.5 uppercase">
+                          Follow-up
+                        </span>
+                      ) : null}
+                    </span>
+                  </td>
                   <td className="px-6 py-3 text-slate-600">{row.doctor_name || 'Doctor'}</td>
                   <td className="px-6 py-3 text-slate-600">
                     {row.slot_start_time
@@ -729,21 +831,115 @@ export default function QueueManagement() {
                         </button>
                       )}
                       {canEnd(row.status) && (
-                        <button
-                          type="button"
-                          disabled={actionBusyId === row.id}
-                          onClick={() => {
-                            void runStatus(row.id, 'completed');
-                          }}
-                          className="rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-                        >
-                          End consultation
-                        </button>
+                        <div className="min-w-[200px] max-w-[260px] shrink-0">
+                          <EndConsultationSplit
+                            compact
+                            disabled={false}
+                            busy={actionBusyId === row.id}
+                            onEndNormal={() =>
+                              runStatus(row.id, 'completed', { is_follow_up: false }, { rethrowError: true })
+                            }
+                            onEndWithFollowUp={(payload) =>
+                              runStatus(row.id, 'completed', payload, { rethrowError: true })
+                            }
+                          />
+                        </div>
                       )}
                       {!canCancel(row.status) && !canShift(row.status) && !canStart(row.status) && !canEnd(row.status) && (
                         <span className="text-xs font-medium text-slate-400">—</span>
                       )}
                     </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section className="overflow-hidden rounded-[40px] border border-slate-100 bg-white shadow-[0_30px_90px_-20px_rgba(0,0,0,0.04)]">
+        <div className="flex flex-col gap-3 border-b border-slate-100 px-6 py-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="text-base font-bold text-slate-900">Completed today</h2>
+            <p className="text-xs font-medium text-slate-500">
+              Finished visits for the selected date{filterDoctorId !== 'all' ? ' (filtered doctor)' : ''}.
+            </p>
+          </div>
+          <label className="inline-flex cursor-pointer items-center gap-2 rounded-2xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-800">
+            <input
+              type="checkbox"
+              className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+              checked={showFollowUpOnly}
+              onChange={(e) => setShowFollowUpOnly(e.target.checked)}
+            />
+            Show follow-up only
+          </label>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[640px] text-left text-sm">
+            <thead className="border-b border-slate-100 bg-slate-50/80 text-xs font-semibold uppercase tracking-wide text-slate-500">
+              <tr>
+                <th className="px-6 py-3">Token</th>
+                <th className="px-6 py-3">Patient</th>
+                <th className="px-6 py-3">Doctor</th>
+                <th className="px-6 py-3">Slot</th>
+                <th className="px-6 py-3">Follow-up</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {!statsLoading && completedRows.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="px-6 py-10 text-center text-sm font-medium text-slate-500">
+                    No completed visits for this view.
+                  </td>
+                </tr>
+              )}
+              {statsLoading && completedRows.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="px-6 py-10 text-center text-sm font-medium text-slate-400">
+                    Loading completed…
+                  </td>
+                </tr>
+              )}
+              {completedRows.map((row) => (
+                <tr key={row.id} className="bg-white">
+                  <td className="px-6 py-3 font-semibold text-slate-900">#{row.token_number ?? '—'}</td>
+                  <td className="px-6 py-3 font-medium text-slate-700">
+                    <span className="inline-flex flex-wrap items-center gap-2">
+                      {row.patient_display_name || row.patient_name || 'Walk-in'}
+                      {rowIsFollowUp(row) ? (
+                        <span className="bg-blue-100 text-blue-600 text-[10px] font-black rounded-md px-2 py-0.5 uppercase">
+                          Follow-up
+                        </span>
+                      ) : null}
+                    </span>
+                  </td>
+                  <td className="px-6 py-3 text-slate-600">{row.doctor_name || 'Doctor'}</td>
+                  <td className="px-6 py-3 text-slate-600">
+                    {row.slot_start_time
+                      ? `${formatTime12(row.slot_start_time)}${row.slot_end_time ? ` - ${formatTime12(row.slot_end_time)}` : ''}`
+                      : row.appointment_time || '—'}
+                  </td>
+                  <td className="px-6 py-3 text-xs text-slate-600">
+                    {rowIsFollowUp(row) ? (
+                      <div className="space-y-2">
+                        <span className="inline-block bg-blue-100 px-2 py-1 text-[10px] font-black uppercase tracking-wide text-blue-600 rounded-md">
+                          Follow-up
+                        </span>
+                        {row.follow_up_date ? (
+                          <p className="font-semibold text-slate-800">
+                            {String(row.follow_up_date).slice(0, 10)}
+                          </p>
+                        ) : null}
+                        {row.follow_up_instructions ? (
+                          <p className="max-w-xs text-[11px] leading-snug text-slate-500">
+                            {row.follow_up_instructions}
+                          </p>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <span className="text-slate-400">—</span>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -818,11 +1014,6 @@ export default function QueueManagement() {
         </section>
       )}
 
-      {isReceptionist && (
-        <p className="text-center text-xs text-slate-400">
-          Reception view: manage tokens above; doctors add patients from their workstation.
-        </p>
-      )}
     </div>
   );
 }

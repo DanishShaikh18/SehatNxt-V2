@@ -10,8 +10,9 @@ from uuid import UUID
 
 import redis.asyncio as aioredis
 from sqlalchemy import select, and_, func as sa_func
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import aliased, selectinload
 
 from app.core.ist_timezone import IST, now_ist
 from app.core.exceptions import (
@@ -31,6 +32,7 @@ from app.core.exceptions import (
     UserNotFoundError,
     WalkInSlotRequiredOnBreakDayError,
 )
+from app.models.appointment import Appointment
 from app.models.clinic import Clinic
 from app.models.profile import Profile
 from app.models.queue import BookingType, QueueToken, TokenStatus
@@ -297,12 +299,58 @@ async def add_walkin_token(
 
 # ──────────────────── Status transitions ────────────────────
 
+
+async def _sync_appointment_for_completed_token(
+    db: AsyncSession,
+    token: QueueToken,
+    *,
+    is_follow_up: bool,
+    follow_up_date: date | None,
+    follow_up_instructions: str | None,
+    completed_at: datetime,
+) -> None:
+    """Upsert ``appointments`` row for this completed token (``queue_token_id`` unique when set)."""
+    r = await db.execute(select(Appointment).where(Appointment.queue_token_id == token.id).limit(1))
+    appt = r.scalar_one_or_none()
+    ins = (follow_up_instructions or "").strip() if follow_up_instructions else None
+    if ins == "":
+        ins = None
+    if appt is None:
+        appt = Appointment(
+            clinic_id=token.clinic_id,
+            doctor_id=token.doctor_id,
+            patient_id=token.patient_id,
+            appointment_date=token.date,
+            status="completed",
+            is_follow_up=is_follow_up,
+            completed_at=completed_at,
+            follow_up_date=follow_up_date if is_follow_up else None,
+            follow_up_instructions=ins if is_follow_up else None,
+            queue_token_id=token.id,
+        )
+        db.add(appt)
+    else:
+        appt.status = "completed"
+        appt.is_follow_up = is_follow_up
+        appt.completed_at = completed_at
+        appt.follow_up_date = follow_up_date if is_follow_up else None
+        appt.follow_up_instructions = ins if is_follow_up else None
+        appt.queue_token_id = token.id
+        if token.patient_id is not None:
+            appt.patient_id = token.patient_id
+    await db.flush()
+
+
 async def update_token_status(
     db: AsyncSession,
     redis: aioredis.Redis,
     token_id: UUID,
     new_status: TokenStatus,
     actor: User,
+    *,
+    is_follow_up: bool | None = None,
+    follow_up_date: date | None = None,
+    follow_up_instructions: str | None = None,
 ) -> dict[str, Any]:
     """Update the status of a queue token with transition validation."""
     result = await db.execute(select(QueueToken).where(QueueToken.id == token_id))
@@ -340,8 +388,36 @@ async def update_token_status(
         token.consultation_start_time = now
     elif new_status == TokenStatus.completed:
         token.consultation_end_time = now
+        # Coerce with bool() so JSON / ORM truthy values (e.g. numpy.bool_) are not lost vs ``is True``.
+        if is_follow_up is None:
+            token.is_follow_up = False
+        else:
+            token.is_follow_up = bool(is_follow_up)
+        if token.is_follow_up:
+            token.follow_up_date = follow_up_date
+            ins = (follow_up_instructions or "").strip()
+            token.follow_up_instructions = ins if ins else None
+        else:
+            token.follow_up_date = None
+            token.follow_up_instructions = None
 
     await db.flush()
+
+    if new_status == TokenStatus.completed:
+        fu_final = bool(token.is_follow_up)
+        try:
+            await _sync_appointment_for_completed_token(
+                db,
+                token,
+                is_follow_up=fu_final,
+                follow_up_date=token.follow_up_date,
+                follow_up_instructions=token.follow_up_instructions,
+                completed_at=now,
+            )
+            await db.flush()
+        except ProgrammingError:
+            # Older DB without appointment follow-up columns — token state still saved
+            pass
 
     avg_time = await _get_avg_time(db, token.doctor_id)
     token_data = _token_to_dict(token, avg_time)
@@ -762,7 +838,7 @@ async def get_clinic_queue_stats(
     """Totals for a clinic/day. Unknown clinic → zeros (200). No permission → 403."""
     cres = await db.execute(select(Clinic.id).where(Clinic.id == clinic_id))
     if cres.scalar_one_or_none() is None:
-        return {"total": 0, "active": 0, "completed": 0}
+        return {"total": 0, "active": 0, "completed": 0, "pending_follow_ups": 0}
     await _assert_may_access_clinic(db, actor, clinic_id)
 
     base = and_(QueueToken.clinic_id == clinic_id, QueueToken.date == queue_date)
@@ -783,7 +859,31 @@ async def get_clinic_queue_stats(
         )
         or 0
     )
-    return {"total": int(total), "active": int(active), "completed": int(completed)}
+    # Source of truth for reception UI: queue_tokens (not only appointments row)
+    pending_follow_ups = 0
+    try:
+        pending_follow_ups = (
+            await db.scalar(
+                select(sa_func.count())
+                .select_from(QueueToken)
+                .where(
+                    and_(
+                        base,
+                        QueueToken.status == TokenStatus.completed,
+                        QueueToken.is_follow_up.is_(True),
+                    )
+                )
+            )
+            or 0
+        )
+    except ProgrammingError:
+        pending_follow_ups = 0
+    return {
+        "total": int(total),
+        "active": int(active),
+        "completed": int(completed),
+        "pending_follow_ups": int(pending_follow_ups),
+    }
 
 
 async def get_queue_stats(
@@ -797,12 +897,12 @@ async def get_queue_stats(
     if clinic_id is not None:
         return await get_clinic_queue_stats(db, actor, clinic_id, queue_date)
     if doctor_id is None:
-        return {"total": 0, "active": 0, "completed": 0}
+        return {"total": 0, "active": 0, "completed": 0, "pending_follow_ups": 0}
 
     pres = await db.execute(select(Profile.clinic_id).where(Profile.id == doctor_id))
     doc_clinic = pres.scalar_one_or_none()
     if doc_clinic is None:
-        return {"total": 0, "active": 0, "completed": 0}
+        return {"total": 0, "active": 0, "completed": 0, "pending_follow_ups": 0}
     await _assert_may_access_clinic(db, actor, doc_clinic)
 
     base = and_(QueueToken.doctor_id == doctor_id, QueueToken.date == queue_date)
@@ -823,7 +923,30 @@ async def get_queue_stats(
         )
         or 0
     )
-    return {"total": int(total), "active": int(active), "completed": int(completed)}
+    pending_follow_ups = 0
+    try:
+        pending_follow_ups = (
+            await db.scalar(
+                select(sa_func.count())
+                .select_from(QueueToken)
+                .where(
+                    and_(
+                        base,
+                        QueueToken.status == TokenStatus.completed,
+                        QueueToken.is_follow_up.is_(True),
+                    )
+                )
+            )
+            or 0
+        )
+    except ProgrammingError:
+        pending_follow_ups = 0
+    return {
+        "total": int(total),
+        "active": int(active),
+        "completed": int(completed),
+        "pending_follow_ups": int(pending_follow_ups),
+    }
 
 
 async def get_clinic_queue_live(
@@ -868,6 +991,64 @@ async def get_clinic_queue_live(
         slot_end = row[3]
         d = _token_to_dict(token, avg_map.get(token.doctor_id, 15))
         d["doctor_name"] = doctor_name
+        d["slot_start_time"] = slot_start.strftime("%H:%M") if slot_start else None
+        d["slot_end_time"] = slot_end.strftime("%H:%M") if slot_end else None
+        out.append(d)
+    return out
+
+
+async def get_clinic_queue_completed(
+    db: AsyncSession,
+    actor: User,
+    clinic_id: UUID,
+    queue_date: date,
+    doctor_id: UUID | None,
+    follow_up_only: bool,
+) -> list[dict[str, Any]]:
+    """Completed tokens for clinic/day with patient display name (profile join)."""
+    cres = await db.execute(select(Clinic.id).where(Clinic.id == clinic_id))
+    if cres.scalar_one_or_none() is None:
+        return []
+    await _assert_may_access_clinic(db, actor, clinic_id)
+
+    PatientUser = aliased(User)
+    stmt = (
+        select(QueueToken, User.full_name, PatientUser.full_name, Slot.start_time, Slot.end_time)
+        .join(User, User.id == QueueToken.doctor_id)
+        .outerjoin(PatientUser, PatientUser.id == QueueToken.patient_id)
+        .outerjoin(Slot, Slot.id == QueueToken.slot_id)
+        .where(
+            QueueToken.clinic_id == clinic_id,
+            QueueToken.date == queue_date,
+            QueueToken.status == TokenStatus.completed,
+        )
+    )
+    if doctor_id is not None:
+        stmt = stmt.where(QueueToken.doctor_id == doctor_id)
+    if follow_up_only:
+        stmt = stmt.where(QueueToken.is_follow_up.is_(True))
+    stmt = stmt.order_by(
+        QueueToken.consultation_end_time.desc().nulls_last(),
+        QueueToken.token_number.desc(),
+    )
+    result = await db.execute(stmt)
+    rows = result.all()
+
+    doctor_ids = {row[0].doctor_id for row in rows}
+    avg_map: dict[UUID, int] = {}
+    for did in doctor_ids:
+        avg_map[did] = await _get_avg_time(db, did)
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        token = row[0]
+        doctor_name = row[1]
+        profile_name = row[2]
+        slot_start = row[3]
+        slot_end = row[4]
+        d = _token_to_dict(token, avg_map.get(token.doctor_id, 15))
+        d["doctor_name"] = doctor_name
+        d["patient_display_name"] = (profile_name or token.patient_name or "Patient").strip()
         d["slot_start_time"] = slot_start.strftime("%H:%M") if slot_start else None
         d["slot_end_time"] = slot_end.strftime("%H:%M") if slot_end else None
         out.append(d)
@@ -978,6 +1159,9 @@ def _token_to_dict(token: QueueToken, avg_time: int = 15) -> dict[str, Any]:
         "consultation_end_time": (
             token.consultation_end_time.isoformat() if token.consultation_end_time else None
         ),
+        "is_follow_up": bool(getattr(token, "is_follow_up", False)),
+        "follow_up_date": token.follow_up_date.isoformat() if getattr(token, "follow_up_date", None) else None,
+        "follow_up_instructions": getattr(token, "follow_up_instructions", None),
     }
 
 

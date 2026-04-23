@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime, timezone
 
-from sqlalchemy import Date, ForeignKey, Index, String, Uuid, func
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, String, Text, Uuid, func
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -40,6 +40,13 @@ class Appointment(Base):
     appointment_date: Mapped[date] = mapped_column(Date, nullable=False)
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="scheduled", server_default="scheduled"
+    )
+    is_follow_up: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    follow_up_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    follow_up_instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
+    queue_token_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("queue_tokens.id", ondelete="SET NULL"), nullable=True, index=True
     )
     created_at: Mapped[datetime] = mapped_column(
         default=lambda: datetime.now(timezone.utc).replace(tzinfo=None), server_default=func.now()

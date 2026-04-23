@@ -85,7 +85,16 @@ async def update_token_status(
     redis: aioredis.Redis = Depends(get_redis),
 ):
     """Doctor or receptionist updates the status of a queue token."""
-    result = await queue_service.update_token_status(db, redis, token_id, data.status, actor)
+    result = await queue_service.update_token_status(
+        db,
+        redis,
+        token_id,
+        data.status,
+        actor,
+        is_follow_up=data.is_follow_up,
+        follow_up_date=data.follow_up_date,
+        follow_up_instructions=data.follow_up_instructions,
+    )
     return success_response(message="Token status updated.", data=result)
 
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Users, Activity, CheckCircle2, ListOrdered, Calendar, Loader2 } from 'lucide-react';
+import { Users, Activity, CheckCircle2, ListOrdered, Calendar, Loader2, Bell } from 'lucide-react';
 import { toast } from 'sonner';
 import { getAccessToken } from '@/services/api';
 import { fetchProfileAndResolveClinic, resolveClinicId } from '@/services/userProfile';
@@ -66,7 +66,7 @@ export default function ReceptionistDashboard() {
   const [clinicId, setClinicId] = useState(() => boot.snap?.clinicId ?? null);
   const [queueRows, setQueueRows] = useState(() => boot.snap?.queueRows ?? []);
   const [metrics, setMetrics] = useState(
-    () => boot.snap?.metrics ?? { total: 0, active: 0, completed: 0 },
+    () => boot.snap?.metrics ?? { total: 0, active: 0, completed: 0, pending_follow_ups: 0 },
   );
   const [loadHint, setLoadHint] = useState(null);
   const [busyId, setBusyId] = useState(null);
@@ -107,7 +107,7 @@ export default function ReceptionistDashboard() {
       if (cid == null) {
         setClinicId(null);
         setQueueRows([]);
-        setMetrics({ total: 0, active: 0, completed: 0 });
+        setMetrics({ total: 0, active: 0, completed: 0, pending_follow_ups: 0 });
         return;
       }
       setClinicId(cid);
@@ -120,6 +120,7 @@ export default function ReceptionistDashboard() {
         total: stats?.total ?? 0,
         active: stats?.active ?? 0,
         completed: stats?.completed ?? 0,
+        pending_follow_ups: stats?.pending_follow_ups ?? 0,
       };
       setMetrics(nextMetrics);
       const flat = (Array.isArray(live) ? live : []).filter((t) => ACTIVE.has(t.status));
@@ -143,7 +144,7 @@ export default function ReceptionistDashboard() {
         isBenignDashboardDataError(e) || isConnectionFailure(e)
           ? null
           : e?.detail || e?.message || 'Could not load overview.');
-      setMetrics({ total: 0, active: 0, completed: 0 });
+      setMetrics({ total: 0, active: 0, completed: 0, pending_follow_ups: 0 });
       setQueueRows([]);
     } finally {
       hasFetchedOnceRef.current = true;
@@ -288,7 +289,7 @@ export default function ReceptionistDashboard() {
         </label>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <MetricCard
           label="Total"
           value={String(metrics.total)}
@@ -306,6 +307,12 @@ export default function ReceptionistDashboard() {
           value={String(metrics.completed)}
           icon={<CheckCircle2 className="h-7 w-7 text-orange-600" strokeWidth={2} />}
           iconBg="bg-orange-50"
+        />
+        <MetricCard
+          label="Pending follow-ups"
+          value={String(metrics.pending_follow_ups ?? 0)}
+          icon={<Bell className="h-7 w-7 text-sky-600" strokeWidth={2} />}
+          iconBg="bg-sky-50"
         />
       </div>
 

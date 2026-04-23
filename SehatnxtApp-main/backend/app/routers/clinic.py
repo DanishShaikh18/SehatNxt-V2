@@ -76,9 +76,26 @@ async def clinic_queue_live(
     db: AsyncSession = Depends(get_db),
 ):
     """Live token rows for a clinic (and optional doctor). Unknown clinic → empty list."""
-    qd = queue_date or date.today()
+    qd = queue_date or now_ist().date()
     data = await queue_service.get_clinic_queue_live(db, actor, clinic_id, qd, doctor_id)
     return success_response(message="Live queue.", data=data)
+
+
+@router.get("/{clinic_id}/queue/completed")
+async def clinic_queue_completed(
+    clinic_id: UUID,
+    queue_date: date | None = Query(None, description="Queue day (YYYY-MM-DD); defaults to today (IST)"),
+    doctor_id: UUID | None = Query(None, description="Optional filter to one doctor"),
+    follow_up_only: bool = Query(False, description="Only visits flagged for follow-up"),
+    actor: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Completed tokens for receptionist/hospital dashboard (joins patient profile name when available)."""
+    qd = queue_date or now_ist().date()
+    data = await queue_service.get_clinic_queue_completed(
+        db, actor, clinic_id, qd, doctor_id, follow_up_only
+    )
+    return success_response(message="Completed queue.", data=data)
 
 
 @router.get("/search")

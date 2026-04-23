@@ -111,9 +111,42 @@ export async function fetchClinicConsultationsHistory(clinicId, limit = 200) {
  * GET /api/v1/queue/{doctor_id}/{queue_date} — queue_date as YYYY-MM-DD.
  * `doctorId` may be a UUID or the literal `me` (uses logged-in user when Bearer token is sent).
  */
-export async function fetchDoctorQueueForDate(doctorId, queueDateYyyyMmDd) {
-  const { data } = await api.get(`/api/v1/queue/${encodeURIComponent(doctorId)}/${queueDateYyyyMmDd}`);
+export async function fetchDoctorQueueForDate(doctorId, queueDateYyyyMmDd, requestConfig = {}) {
+  const { signal, ...rest } = requestConfig;
+  const { data } = await api.get(`/api/v1/queue/${encodeURIComponent(doctorId)}/${queueDateYyyyMmDd}`, {
+    ...(signal ? { signal } : {}),
+    ...rest,
+  });
   return Array.isArray(data) ? data : [];
+}
+
+/**
+ * When GET /clinics/{id}/queue/completed is missing or errors, build completed rows from
+ * per-doctor GET /queue/{doctorId}/{date} (same tokens, includes completed).
+ */
+export async function fetchCompletedQueueByDoctorQueues(queueDate, doctorIds, { signal } = {}) {
+  const uniq = [...new Set((doctorIds || []).filter(Boolean).map(String))];
+  if (!uniq.length || !queueDate) return [];
+  const lists = await Promise.all(
+    uniq.map((id) => fetchDoctorQueueForDate(id, queueDate, { signal })),
+  );
+  const out = [];
+  for (const list of lists) {
+    for (const row of list) {
+      if (row?.status !== 'completed') continue;
+      out.push({
+        ...row,
+        patient_display_name: row.patient_display_name || row.patient_name || 'Patient',
+      });
+    }
+  }
+  out.sort((a, b) => {
+    const ta = String(a.consultation_end_time || a.date || '');
+    const tb = String(b.consultation_end_time || b.date || '');
+    if (ta !== tb) return tb.localeCompare(ta);
+    return (b.token_number || 0) - (a.token_number || 0);
+  });
+  return out;
 }
 
 /**
@@ -182,10 +215,34 @@ export async function fetchMyQueueToday() {
   return data;
 }
 
-/** PATCH /api/v1/queue/token/{tokenId}/status — body { status } */
-export async function patchTokenStatus(tokenId, status) {
-  const { data } = await api.patch(`/api/v1/queue/token/${tokenId}/status`, { status }, { timeout: 30_000 });
+/** PATCH /api/v1/queue/token/{tokenId}/status — body { status, is_follow_up?, follow_up_date?, follow_up_instructions? } */
+export async function patchTokenStatus(tokenId, status, extras) {
+  const body = { status };
+  if (extras != null && typeof extras === 'object') {
+    for (const [k, v] of Object.entries(extras)) {
+      if (v !== undefined) body[k] = v;
+    }
+  }
+  const { data } = await api.patch(`/api/v1/queue/token/${tokenId}/status`, body, { timeout: 30_000 });
   return data;
+}
+
+/** GET /api/v1/clinics/{id}/queue/completed — completed rows for receptionist dashboard */
+export async function fetchClinicQueueCompleted(clinicId, { queueDate, doctorId, followUpOnly, ...requestConfig } = {}) {
+  const params = {};
+  if (queueDate) params.queue_date = queueDate;
+  if (doctorId) params.doctor_id = doctorId;
+  if (followUpOnly) params.follow_up_only = true;
+  const { signal, ...rest } = requestConfig;
+  const { data } = await api.get(`/api/v1/clinics/${clinicId}/queue/completed`, {
+    params,
+    ...(signal ? { signal } : {}),
+    ...rest,
+  });
+  if (Array.isArray(data)) return data;
+  if (data && Array.isArray(data.items)) return data.items;
+  if (data && Array.isArray(data.rows)) return data.rows;
+  return [];
 }
 
 /** DELETE /api/v1/tokens/{tokenId} */

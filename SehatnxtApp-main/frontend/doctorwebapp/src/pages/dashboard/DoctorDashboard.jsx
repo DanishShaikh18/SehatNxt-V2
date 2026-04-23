@@ -18,6 +18,7 @@ import {
   writeDoctorDashboardNavCache,
   invalidateDoctorDashboardNavCache,
 } from '@/lib/dashboardNavCache';
+import EndConsultationSplit from '@/components/queue/EndConsultationSplit';
 
 function todayIso() {
   return new Date().toISOString().slice(0, 10);
@@ -72,6 +73,7 @@ export default function DoctorDashboard() {
   const [initialLoading, setInitialLoading] = useState(() => !boot);
   /** Subtle indicator when re-fetching while dashboard data is already shown. */
   const [refreshing, setRefreshing] = useState(false);
+  const [consultEndBusy, setConsultEndBusy] = useState(false);
 
   const hasLoadedOnceRef = useRef(!!boot);
   const wsDebounceRef = useRef(null);
@@ -196,7 +198,8 @@ export default function DoctorDashboard() {
 
   const sameTokenId = (a, b) => String(a) === String(b);
 
-  const runStatus = async (tokenId, status) => {
+  const runStatus = async (tokenId, status, completionExtras = undefined, opts = {}) => {
+    const { rethrowError = false } = opts;
     if (status === 'arrived') {
       const prevTokens = tokens.map((t) => ({ ...t }));
       const prevSnapshot = snapshot
@@ -266,14 +269,24 @@ export default function DoctorDashboard() {
     }
 
     if (status === 'completed') {
+      const body = {
+        is_follow_up: false,
+        ...(completionExtras && typeof completionExtras === 'object' && !Array.isArray(completionExtras)
+          ? completionExtras
+          : {}),
+      };
       const cur = snapshot?.current;
       if (!cur || !sameTokenId(cur.id, tokenId)) {
+        setConsultEndBusy(true);
         try {
-          await patchTokenStatus(tokenId, status);
+          await patchTokenStatus(tokenId, status, body);
           window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
           void loadToday();
         } catch (err) {
+          if (rethrowError) throw err;
           toast.error(getApiErrorDetail(err, 'Action failed'));
+        } finally {
+          setConsultEndBusy(false);
         }
         return;
       }
@@ -291,14 +304,18 @@ export default function DoctorDashboard() {
           next_in_line: pickNextInLineFromTokens(nextTokens, [tokenId]),
         };
       });
+      setConsultEndBusy(true);
       try {
-        await patchTokenStatus(tokenId, status);
+        await patchTokenStatus(tokenId, status, body);
         window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
         void loadToday();
       } catch (err) {
         setTokens(prevTokens);
         setSnapshot(prevSnapshot);
+        if (rethrowError) throw err;
         toast.error(getApiErrorDetail(err, 'Action failed'));
+      } finally {
+        setConsultEndBusy(false);
       }
       return;
     }
@@ -411,13 +428,18 @@ export default function DoctorDashboard() {
                     {current.patient_phone}
                   </p>
                   <p className="mt-2 text-sm text-slate-500">Token #{current.token_number}</p>
-                  <button
-                    type="button"
-                    onClick={() => runStatus(current.id, 'completed')}
-                    className="mt-5 w-full rounded-xl bg-slate-900 py-3 text-sm font-semibold text-white hover:bg-slate-800"
-                  >
-                    End consultation
-                  </button>
+                  <div className="mt-5">
+                    <EndConsultationSplit
+                      disabled={!current}
+                      busy={consultEndBusy}
+                      onEndNormal={() =>
+                        runStatus(current.id, 'completed', { is_follow_up: false }, { rethrowError: true })
+                      }
+                      onEndWithFollowUp={(payload) =>
+                        runStatus(current.id, 'completed', payload, { rethrowError: true })
+                      }
+                    />
+                  </div>
                 </>
               ) : (
                 <p className="mt-4 text-sm text-slate-500">No active consultation.</p>

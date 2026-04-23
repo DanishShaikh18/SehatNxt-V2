@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import secrets
 from typing import Any
@@ -23,6 +24,17 @@ from app.models.clinic import Clinic
 from app.models.profile import Profile
 from app.models.user import User, UserRole, UserStatus
 from app.schemas.clinic import ClinicCreateRequest, ClinicJoinRequest, MemberActiveRequest
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance between two WGS84 points (kilometres)."""
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    c = 2 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+    return r * c
 
 
 async def _allocate_clinic_code(db: AsyncSession, name: str) -> str:
@@ -187,6 +199,9 @@ async def browse_public_doctors(
     db: AsyncSession,
     q: str = "",
     specialty: str | None = None,
+    location: str | None = None,
+    lat: float | None = None,
+    lng: float | None = None,
 ) -> list[dict[str, Any]]:
     """All doctors at active clinics — public patient browse (no auth).
 
@@ -221,6 +236,17 @@ async def browse_public_doctors(
                 Clinic.city.ilike(term),
             )
         )
+    if location and location.strip():
+        loc = f"%{location.strip()}%"
+        stmt = stmt.where(
+            or_(
+                Clinic.city.ilike(loc),
+                Clinic.state.ilike(loc),
+                Clinic.address.ilike(loc),
+                Clinic.pincode.ilike(loc),
+                Clinic.name.ilike(loc),
+            )
+        )
     stmt = stmt.order_by(Clinic.name, User.full_name).limit(200)
     result = await db.execute(stmt)
     rows = result.all()
@@ -251,7 +277,74 @@ async def browse_public_doctors(
                 },
             }
         )
+    sort_lat: float | None = None
+    sort_lng: float | None = None
+    if lat is not None and lng is not None:
+        try:
+            sort_lat, sort_lng = float(lat), float(lng)
+        except (TypeError, ValueError):
+            sort_lat, sort_lng = None, None
+    if sort_lat is not None and sort_lng is not None:
+
+        def _dist_key(item: dict[str, Any]) -> float:
+            c = item.get("clinic") or {}
+            la, lo = c.get("latitude"), c.get("longitude")
+            if la is None or lo is None:
+                return 9e9
+            try:
+                return _haversine_km(sort_lat, sort_lng, float(la), float(lo))
+            except (TypeError, ValueError):
+                return 9e9
+
+        out.sort(key=_dist_key)
     return out
+
+
+async def get_public_doctor_by_id(db: AsyncSession, doctor_id: UUID) -> dict[str, Any] | None:
+    """Single doctor for patient profile / deep links (same shape as browse rows)."""
+    stmt = (
+        select(User, Profile, Clinic)
+        .join(Profile, User.id == Profile.id)
+        .join(Clinic, Profile.clinic_id == Clinic.id)
+        .where(
+            User.id == doctor_id,
+            User.role == UserRole.doctor,
+            User.status.in_((UserStatus.approved, UserStatus.active)),
+            Profile.profile_role == UserRole.doctor.value,
+            Profile.is_active.is_(True),
+            Profile.clinic_id.isnot(None),
+            Clinic.is_active.is_(True),
+        )
+        .limit(1)
+    )
+    result = await db.execute(stmt)
+    row = result.one_or_none()
+    if row is None:
+        return None
+    u, dp, clinic = row
+    return {
+        "id": str(u.id),
+        "full_name": u.full_name,
+        "specialization": dp.specialization,
+        "qualification": dp.qualification,
+        "experience_years": dp.experience_years,
+        "registration_number": dp.registration_number,
+        "avg_consultation_time": dp.avg_consultation_time,
+        "working_days": dp.working_days,
+        "daily_schedule": dp.daily_schedule,
+        "clinic_id": str(clinic.id),
+        "is_verified": u.status in (UserStatus.approved, UserStatus.active),
+        "clinic": {
+            "id": str(clinic.id),
+            "name": clinic.name,
+            "address": clinic.address,
+            "city": clinic.city,
+            "state": clinic.state,
+            "pincode": clinic.pincode,
+            "latitude": clinic.latitude,
+            "longitude": clinic.longitude,
+        },
+    }
 
 
 async def join_clinic(db: AsyncSession, user: User, data: ClinicJoinRequest) -> dict[str, Any]:
@@ -340,8 +433,22 @@ async def _ensure_clinic_owner(db: AsyncSession, actor: User, clinic_id: UUID) -
         raise InsufficientPermissionsError()
 
 
+async def _ensure_clinic_roster_readable(db: AsyncSession, actor: User, clinic_id: UUID) -> None:
+    """Clinic owner doctors and receptionists may read the on-clinic roster (e.g. queue staff list)."""
+    if not actor.profile:
+        raise InsufficientPermissionsError()
+    p = actor.profile
+    if p.clinic_id != clinic_id:
+        raise InsufficientPermissionsError()
+    if actor.role == UserRole.doctor and p.is_clinic_owner:
+        return
+    if actor.role == UserRole.receptionist:
+        return
+    raise InsufficientPermissionsError()
+
+
 async def list_clinic_members(db: AsyncSession, actor: User, clinic_id: UUID) -> dict[str, Any]:
-    await _ensure_clinic_owner(db, actor, clinic_id)
+    await _ensure_clinic_roster_readable(db, actor, clinic_id)
 
     doc_result = await db.execute(
         select(User)

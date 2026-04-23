@@ -14,7 +14,7 @@ import { getAccessToken } from '@/services/api';
 import { fetchUserProfile, resolveClinicId, readPersistedClinicIdFromStorage } from '@/services/userProfile';
 import { applyProfileToSession } from '@/lib/approvalPipeline';
 import { mergePageNavCache, readPageNavCache, pageNavKeys } from '@/lib/pageNavCache';
-import { fetchBookableDoctors, fetchClinicMembers, postWalkIn } from '@/services/clinicApi';
+import { fetchClinicMembers, postWalkIn } from '@/services/clinicApi';
 import { todayLocalYyyyMmDd, isUuidString } from '@/lib/dateLocal';
 import { getApiErrorDetail } from '@/lib/apiError';
 import { slotHasServerBreakFlag } from '@/lib/slotScheduledBreaks';
@@ -174,6 +174,9 @@ export default function AssignPatient() {
         me?.is_owner ||
         me?.raw?.doctor_profile?.is_clinic_owner,
     );
+    const receptionistEffective = isReceptionist || roleLower === 'receptionist';
+    /** Same clinic roster as Queue Management (members API for owner + receptionist). */
+    const useClinicMembersRoster = ownerEffective || receptionistEffective;
     const staffDoctorOnly = roleLower === 'doctor' && !ownerEffective;
 
     if (staffDoctorOnly && !me?.id) {
@@ -183,14 +186,14 @@ export default function AssignPatient() {
 
     const snap = readPageNavCache(doctorListNavKey);
     let cachedList = null;
-    if (ownerEffective && snap?.apiMembers?.doctors?.length) {
+    if (useClinicMembersRoster && snap?.apiMembers?.doctors?.length) {
       cachedList = snap.apiMembers.doctors.map((d) => ({
         id: String(d.id),
         name: d.name,
         spec: d.role || d.specialization || 'Doctor',
       }));
     } else if (
-      (isReceptionist || roleLower === 'receptionist') &&
+      receptionistEffective &&
       Array.isArray(snap?.bookableDoctors) &&
       snap.bookableDoctors.length
     ) {
@@ -228,7 +231,7 @@ export default function AssignPatient() {
           return;
         }
 
-        if (ownerEffective && clinicId) {
+        if (useClinicMembersRoster && clinicId) {
           const data = await fetchClinicMembers(clinicId);
           const raw = Array.isArray(data?.doctors) ? data.doctors : [];
           list = raw.map((d) => ({
@@ -238,20 +241,6 @@ export default function AssignPatient() {
           }));
           setDoctorOptions(list);
           mergePageNavCache(doctorListNavKey, { apiMembers: data });
-          applyPresetOrDefault(list);
-          return;
-        }
-
-        if ((isReceptionist || roleLower === 'receptionist') && clinicId) {
-          const data = await fetchBookableDoctors(clinicId);
-          const raw = Array.isArray(data) ? data : [];
-          list = raw.map((d) => ({
-            id: String(d.id),
-            name: d.full_name || d.name,
-            spec: d.specialization || 'Doctor',
-          }));
-          setDoctorOptions(list);
-          mergePageNavCache(doctorListNavKey, { bookableDoctors: raw });
           applyPresetOrDefault(list);
           return;
         }

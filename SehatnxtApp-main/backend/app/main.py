@@ -3,6 +3,7 @@
 import os
 import logging
 from contextlib import asynccontextmanager
+from uuid import UUID
 
 from fastapi import Depends, FastAPI, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -63,10 +64,13 @@ app = FastAPI(
 # Optimized for DigitalOcean + Vercel Production
 origins = [
     "http://localhost:5173",            # Local Vite
+    "http://localhost:3000",            # userwebapp local dev
+    "http://localhost:3001",            # userwebapp alt local port
     "http://localhost:8081",            # Expo/Mobile Dev
     "https://sehatnxt-app.vercel.app",  # Doctor Web App (Vercel)
     "https://sehatnxt.com",             # Main Domain
-    "https://api.sehatnxt.com",         # Custom API Domain
+    "https://api.sehatnxt.com",
+    "https://app.sehatnxt.com",         # User / app domain (safe to add; does not remove other origins)
 ]
 
 app.add_middleware(
@@ -126,14 +130,52 @@ async def legacy_user_profile(
 
 @app.get("/api/v1/browse/doctors", tags=["Doctors"])
 @app.get("/api/v1/doctors", tags=["Doctors"])
+@app.get("/api/v1/doctor", tags=["Doctors (compat)"])
+@app.get("/api/v1/doctor/", tags=["Doctors (compat)"])
 async def browse_doctors_public(
     q: str = Query("", description="Search term"),
     specialty: str = Query("", description="Specialization filter"),
+    location: str = Query(
+        "",
+        description="City, area, or clinic — filters by clinic address fields",
+    ),
+    lat: float | None = Query(
+        None,
+        description="Optional: user latitude — results sorted by distance to clinic when lng is also set",
+    ),
+    lng: float | None = Query(
+        None,
+        description="Optional: user longitude — results sorted by distance to clinic when lat is also set",
+    ),
     db: AsyncSession = Depends(get_db),
 ):
     spec = specialty.strip() or None
-    data = await clinic_service.browse_public_doctors(db, q, specialty=spec)
+    loc = location.strip() or None
+    data = await clinic_service.browse_public_doctors(
+        db, q, specialty=spec, location=loc, lat=lat, lng=lng
+    )
     return success_response(message="Doctors found.", data=data)
+
+
+@app.get("/api/v1/doctors/{doctor_id}", tags=["Doctors"])
+@app.get("/api/v1/doctor/{doctor_id}", tags=["Doctors (compat)"])
+async def get_public_doctor(doctor_id: UUID, db: AsyncSession = Depends(get_db)):
+    """Public doctor profile by user id (same payload as browse list items).
+
+    ``/api/v1/doctor/{id}`` is an additive alias for older clients; ``/api/v1/doctors/{id}`` remains canonical.
+    """
+    data = await clinic_service.get_public_doctor_by_id(db, doctor_id)
+    if data is None:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content=error_response(
+                message="Doctor not found.",
+                error_code="DOCTOR_NOT_FOUND",
+                detail=str(doctor_id),
+            ),
+        )
+    return success_response(message="Doctor found.", data=data)
+
 
 # Include All Routers
 app.include_router(auth.router)

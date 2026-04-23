@@ -169,7 +169,7 @@ export function writeReceptionistDashboardNavCache({ queueDate, clinicId, metric
     token,
     queueDate,
     clinicId: clinicId ?? null,
-    metrics: metrics ? { ...metrics } : { total: 0, active: 0, completed: 0 },
+    metrics: metrics ? { ...metrics } : { total: 0, active: 0, completed: 0, pending_follow_ups: 0 },
     queueRows: Array.isArray(queueRows) ? [...queueRows] : [],
   };
   storageSet(SK_RECEPTIONIST, receptionistNav);
