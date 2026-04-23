@@ -36,6 +36,9 @@ import {
   reorderQueueToken,
   deleteToken,
 } from '@/services/clinicApi';
+import { useDashboardData } from '@/hooks/useDashboardData';
+import { followupsToCompletedRows } from '@/lib/dashboardRpcMap';
+import { isSupabaseConfigured } from '@/lib/supabaseClient';
 import EndConsultationSplit from '@/components/queue/EndConsultationSplit';
 import { todayIsoLocal } from '@/lib/queueMetrics';
 import {
@@ -168,6 +171,12 @@ export default function QueueManagement() {
     return [];
   }, [apiMembers, bookableDoctors, isOwner]);
 
+  const rpcDoctorFilterId = useMemo(
+    () => (isUuid(filterDoctorId) ? filterDoctorId : null),
+    [filterDoctorId],
+  );
+  const { refetch: refetchDashRpc } = useDashboardData(rpcDoctorFilterId, queueDate);
+
   const refreshQueueData = useCallback(
     async (mode = 'foreground') => {
       if (!getAccessToken() || !clinicId) return;
@@ -191,82 +200,166 @@ export default function QueueManagement() {
       }
 
       try {
-        let statsPromise;
-        if (filterDoctorId === 'all') {
-          statsPromise = fetchClinicStats(clinicId, queueDate, { signal });
-        } else if (isUuid(filterDoctorId)) {
-          statsPromise = fetchQueueStats({ doctorId: filterDoctorId, queueDate, signal });
-        } else {
-          if (!signal.aborted) setStatsLoading(false);
-          if (!signal.aborted) setBgRefreshing(false);
-          setCompletedRows([]);
-          return;
-        }
-        const rowsPromise = fetchClinicQueueLive(clinicId, {
-          queueDate,
-          doctorId: filterDoctorId === 'all' ? undefined : filterDoctorId,
-          signal,
-        });
-        const [statsData, rows] = await Promise.all([statsPromise, rowsPromise]);
-        if (signal.aborted) return;
-        const list = Array.isArray(rows) ? rows : [];
+        if (isUuid(filterDoctorId)) {
+          if (isSupabaseConfigured) {
+            const dash = await refetchDashRpc();
+            if (signal.aborted) return;
+            if (!dash?.stats) {
+              if (!signal.aborted) {
+                toast.error('Dashboard data unavailable. Check Supabase RPC and keys.');
+              }
+              setQueueStats(null);
+              setLiveRows([]);
+              setCompletedRows([]);
+              return;
+            }
+            const statsData = {
+              total: dash.stats.total,
+              active: dash.stats.active,
+              completed: dash.stats.completed,
+              waiting: dash.stats.waiting,
+              pending_follow_ups: dash.stats.pending_followups,
+            };
+            const list = Array.isArray(dash.live_queue) ? dash.live_queue : [];
+            const dn = doctorOptions.find((d) => String(d.id) === String(filterDoctorId))?.name;
+            let doneList = followupsToCompletedRows(dash.followups, filterDoctorId, dn);
+            if (showFollowUpOnly) {
+              doneList = doneList.filter((r) => rowIsFollowUp(r));
+            }
+            setQueueStats(statsData);
+            setLiveRows(list);
+            setCompletedRows(doneList);
+            cache.set(key, statsData, list);
+            writePageNavCache(pageNavKeys.queueManagement(String(clinicId), queueDate, filterDoctorId), {
+              stats: statsData,
+              rows: list,
+            });
+          } else {
+            const statsPromise = fetchQueueStats({ doctorId: filterDoctorId, queueDate, signal });
+            const rowsPromise = fetchClinicQueueLive(clinicId, {
+              queueDate,
+              doctorId: filterDoctorId,
+              signal,
+            });
+            const [statsData, rows] = await Promise.all([statsPromise, rowsPromise]);
+            if (signal.aborted) return;
+            const list = Array.isArray(rows) ? rows : [];
 
-        let doneList = [];
-        try {
-          doneList = await fetchClinicQueueCompleted(clinicId, {
+            let doneList = [];
+            try {
+              doneList = await fetchClinicQueueCompleted(clinicId, {
+                queueDate,
+                doctorId: filterDoctorId,
+                followUpOnly: showFollowUpOnly,
+                signal,
+              });
+            } catch (err) {
+              if (!isAbortError(err) && !signal.aborted) {
+                console.warn('[QueueManagement] /queue/completed failed:', err);
+              }
+            }
+            if (!Array.isArray(doneList)) doneList = [];
+
+            const completedCount = Number(statsData?.completed ?? 0);
+            const needDoctorQueueFallback =
+              !signal.aborted &&
+              doneList.length === 0 &&
+              completedCount > 0 &&
+              isUuid(filterDoctorId);
+
+            if (needDoctorQueueFallback) {
+              try {
+                let merged = await fetchCompletedQueueByDoctorQueues(
+                  queueDate,
+                  [filterDoctorId],
+                  { signal },
+                );
+                merged = merged.filter((t) => String(t.doctor_id) === String(filterDoctorId));
+                if (showFollowUpOnly) {
+                  merged = merged.filter((r) => rowIsFollowUp(r));
+                }
+                doneList = merged;
+              } catch (err) {
+                if (!isAbortError(err) && !signal.aborted) {
+                  console.warn('[QueueManagement] completed fallback (per-doctor queues) failed:', err);
+                }
+              }
+            }
+
+            setQueueStats(statsData);
+            setLiveRows(list);
+            setCompletedRows(doneList);
+            cache.set(key, statsData, list);
+            writePageNavCache(pageNavKeys.queueManagement(String(clinicId), queueDate, filterDoctorId), {
+              stats: statsData,
+              rows: list,
+            });
+          }
+        } else {
+          let statsPromise;
+          if (filterDoctorId === 'all') {
+            statsPromise = fetchClinicStats(clinicId, queueDate, { signal });
+          } else {
+            if (!signal.aborted) setStatsLoading(false);
+            if (!signal.aborted) setBgRefreshing(false);
+            setCompletedRows([]);
+            return;
+          }
+          const rowsPromise = fetchClinicQueueLive(clinicId, {
             queueDate,
             doctorId: filterDoctorId === 'all' ? undefined : filterDoctorId,
-            followUpOnly: showFollowUpOnly,
             signal,
           });
-        } catch (err) {
-          if (!isAbortError(err) && !signal.aborted) {
-            console.warn('[QueueManagement] /queue/completed failed:', err);
-          }
-        }
-        if (!Array.isArray(doneList)) doneList = [];
+          const [statsData, rows] = await Promise.all([statsPromise, rowsPromise]);
+          if (signal.aborted) return;
+          const list = Array.isArray(rows) ? rows : [];
 
-        const completedCount = Number(statsData?.completed ?? 0);
-        const needDoctorQueueFallback =
-          !signal.aborted &&
-          doneList.length === 0 &&
-          completedCount > 0 &&
-          (() => {
-            if (filterDoctorId === 'all') {
-              return doctorOptions.some((d) => isUuid(d.id));
-            }
-            return isUuid(filterDoctorId);
-          })();
-
-        if (needDoctorQueueFallback) {
-          const doctorIds =
-            filterDoctorId === 'all'
-              ? doctorOptions.map((d) => d.id).filter((id) => isUuid(id))
-              : [filterDoctorId];
+          let doneList = [];
           try {
-            let merged = await fetchCompletedQueueByDoctorQueues(queueDate, doctorIds, { signal });
-            if (filterDoctorId !== 'all') {
-              merged = merged.filter((t) => String(t.doctor_id) === String(filterDoctorId));
-            }
-            if (showFollowUpOnly) {
-              merged = merged.filter((r) => rowIsFollowUp(r));
-            }
-            doneList = merged;
+            doneList = await fetchClinicQueueCompleted(clinicId, {
+              queueDate,
+              doctorId: undefined,
+              followUpOnly: showFollowUpOnly,
+              signal,
+            });
           } catch (err) {
             if (!isAbortError(err) && !signal.aborted) {
-              console.warn('[QueueManagement] completed fallback (per-doctor queues) failed:', err);
+              console.warn('[QueueManagement] /queue/completed failed:', err);
             }
           }
-        }
+          if (!Array.isArray(doneList)) doneList = [];
 
-        setQueueStats(statsData);
-        setLiveRows(list);
-        setCompletedRows(doneList);
-        cache.set(key, statsData, list);
-        writePageNavCache(pageNavKeys.queueManagement(String(clinicId), queueDate, filterDoctorId), {
-          stats: statsData,
-          rows: list,
-        });
+          const completedCount = Number(statsData?.completed ?? 0);
+          const needDoctorQueueFallback =
+            !signal.aborted &&
+            doneList.length === 0 &&
+            completedCount > 0 &&
+            doctorOptions.some((d) => isUuid(d.id));
+
+          if (needDoctorQueueFallback) {
+            const doctorIds = doctorOptions.map((d) => d.id).filter((id) => isUuid(id));
+            try {
+              let merged = await fetchCompletedQueueByDoctorQueues(queueDate, doctorIds, { signal });
+              if (showFollowUpOnly) {
+                merged = merged.filter((r) => rowIsFollowUp(r));
+              }
+              doneList = merged;
+            } catch (err) {
+              if (!isAbortError(err) && !signal.aborted) {
+                console.warn('[QueueManagement] completed fallback (per-doctor queues) failed:', err);
+              }
+            }
+          }
+
+          setQueueStats(statsData);
+          setLiveRows(list);
+          setCompletedRows(doneList);
+          cache.set(key, statsData, list);
+          writePageNavCache(pageNavKeys.queueManagement(String(clinicId), queueDate, filterDoctorId), {
+            stats: statsData,
+            rows: list,
+          });
+        }
       } catch (err) {
         if (isAbortError(err) || signal.aborted) return;
         const snap = cache.get(key);
@@ -284,7 +377,7 @@ export default function QueueManagement() {
         }
       }
     },
-    [clinicId, queueDate, filterDoctorId, showFollowUpOnly, doctorOptions, cache],
+    [clinicId, queueDate, filterDoctorId, showFollowUpOnly, doctorOptions, cache, refetchDashRpc],
   );
 
   useEffect(() => {

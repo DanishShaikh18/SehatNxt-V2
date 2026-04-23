@@ -5,13 +5,13 @@ import Footer from '../components/Footer';
 const PrivacyScreen = () => {
     return (
         <div className="flex flex-col bg-white min-h-screen">
-            <Header />
-            <div className="flex-1 w-full max-w-4xl mx-auto px-6 py-12 pb-24">
-
-                {/* Title & Metadata */}
-                <h1 className="text-[32px] md:text-[40px] font-[900] text-slate-900 tracking-tight leading-tight mb-2">Privacy Policy</h1>
-                <p className="text-sm font-semibold text-slate-400 mb-8 uppercase tracking-wider">Version V1.0 | Effective Date: 12 April, 2026</p>
-
+            <Header
+                variant="compact"
+                showBack
+                title="Privacy Policy"
+                subtitle="Version V1.0 | Effective Date: 12 April, 2026"
+            />
+            <div className="flex-1 w-full max-w-4xl mx-auto px-6 py-8 md:py-12 pb-24">
                 <div className="text-slate-600 space-y-8 text-[16px] md:text-[17px] leading-relaxed">
 
                     {/* Section 1 */}

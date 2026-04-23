@@ -12,12 +12,15 @@ import {
   reorderQueueToken,
   deleteToken,
 } from '@/services/clinicApi';
+import { isSupabaseConfigured } from '@/lib/supabaseClient';
 import { getApiErrorDetail } from '@/lib/apiError';
 import {
   readDoctorDashboardNavCache,
   writeDoctorDashboardNavCache,
   invalidateDoctorDashboardNavCache,
 } from '@/lib/dashboardNavCache';
+import { buildDoctorSnapshotFromRpc } from '@/lib/dashboardRpcMap';
+import { useDashboardData } from '@/hooks/useDashboardData';
 import EndConsultationSplit from '@/components/queue/EndConsultationSplit';
 
 function todayIso() {
@@ -67,96 +70,112 @@ const WS_REFRESH_DEBOUNCE_MS = 200;
 export default function DoctorDashboard() {
   const boot = useMemo(() => readDoctorDashboardNavCache(), []);
   const [doctorId, setDoctorId] = useState(() => boot?.doctorId ?? null);
+  const [profileLoading, setProfileLoading] = useState(() => !boot?.doctorId);
   const [snapshot, setSnapshot] = useState(() => boot?.snapshot ?? null);
   const [tokens, setTokens] = useState(() => boot?.tokens ?? []);
-  /** Full-page skeleton only when there is no fresh dashboard nav cache (memory or sessionStorage). */
-  const [initialLoading, setInitialLoading] = useState(() => !boot);
-  /** Subtle indicator when re-fetching while dashboard data is already shown. */
-  const [refreshing, setRefreshing] = useState(false);
   const [consultEndBusy, setConsultEndBusy] = useState(false);
+  const [restLoading, setRestLoading] = useState(false);
+  const lastSnapshotRef = useRef(null);
 
-  const hasLoadedOnceRef = useRef(!!boot);
   const wsDebounceRef = useRef(null);
-  /** Resolved doctor id from profile — reused so WS/refresh skips extra profile round-trips. */
-  const resolvedDoctorIdRef = useRef(boot?.doctorId ?? null);
-  const lastSnapshotRef = useRef(boot?.snapshot ?? null);
+  const queueDay = useMemo(() => todayIso(), []);
 
-  const loadToday = useCallback(async () => {
-    if (!getAccessToken()) {
-      invalidateDoctorDashboardNavCache();
-      resolvedDoctorIdRef.current = null;
-      setDoctorId(null);
-      hasLoadedOnceRef.current = true;
-      setInitialLoading(false);
-      setRefreshing(false);
+  const { data, loading: dashLoading, refreshing, error, refetch } = useDashboardData(doctorId, queueDay);
+
+  const reloadQueue = useCallback(async () => {
+    if (isSupabaseConfigured) {
+      await refetch();
       return;
     }
-
-    const isBackground = hasLoadedOnceRef.current;
-    if (isBackground) {
-      setRefreshing(true);
-    } else {
-      setInitialLoading(true);
-    }
-
+    if (!getAccessToken() || !doctorId) return;
+    setRestLoading(true);
     try {
-      let uid = resolvedDoctorIdRef.current;
-      let data;
-      if (!uid) {
-        const [p, todaySnap] = await Promise.all([fetchUserProfile(), fetchMyQueueToday()]);
-        uid = p?.id;
-        if (!uid) {
-          resolvedDoctorIdRef.current = null;
-          invalidateDoctorDashboardNavCache();
-          setDoctorId(null);
-          setSnapshot(null);
-          setTokens([]);
-          lastSnapshotRef.current = null;
-          return;
-        }
-        resolvedDoctorIdRef.current = uid;
-        setDoctorId(uid);
-        data = todaySnap;
-      } else {
-        data = await fetchMyQueueToday();
+      const todaySnap = await fetchMyQueueToday();
+      if (todaySnap != null) {
+        lastSnapshotRef.current = todaySnap;
+        setSnapshot(todaySnap);
       }
-      if (data != null) {
-        lastSnapshotRef.current = data;
-        setSnapshot(data);
-      }
-      const day = data?.queue_date || lastSnapshotRef.current?.queue_date || todayIso();
+      const day = todaySnap?.queue_date || lastSnapshotRef.current?.queue_date || queueDay;
       const q = await fetchDoctorQueueForDate('me', day);
       const nextTokens = q != null && Array.isArray(q) ? q : [];
       setTokens(nextTokens);
       writeDoctorDashboardNavCache({
-        doctorId: uid,
+        doctorId,
         snapshot: lastSnapshotRef.current,
         tokens: nextTokens,
       });
     } catch (err) {
       toast.error(getApiErrorDetail(err, 'Could not load queue'));
     } finally {
-      hasLoadedOnceRef.current = true;
-      setInitialLoading(false);
-      setRefreshing(false);
+      setRestLoading(false);
     }
-  }, []);
+  }, [doctorId, queueDay, refetch]);
 
   useEffect(() => {
-    loadToday();
-  }, [loadToday]);
+    if (error) toast.error(error);
+  }, [error]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !doctorId) return;
+    const q = data?.live_queue;
+    if (!Array.isArray(q)) return;
+    const sorted = [...q].sort((a, b) => (a.token_number || 0) - (b.token_number || 0));
+    setTokens(sorted);
+    setSnapshot(buildDoctorSnapshotFromRpc(sorted, queueDay));
+    writeDoctorDashboardNavCache({
+      doctorId,
+      snapshot: buildDoctorSnapshotFromRpc(sorted, queueDay),
+      tokens: sorted,
+    });
+  }, [data?.live_queue, queueDay, doctorId]);
+
+  useEffect(() => {
+    if (isSupabaseConfigured || !doctorId) return;
+    void reloadQueue();
+  }, [isSupabaseConfigured, doctorId, queueDay, reloadQueue]);
+
+  useEffect(() => {
+    if (doctorId) {
+      setProfileLoading(false);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      if (!getAccessToken()) {
+        invalidateDoctorDashboardNavCache();
+        if (!cancelled) setProfileLoading(false);
+        return;
+      }
+      try {
+        const p = await fetchUserProfile();
+        if (cancelled) return;
+        const id = p?.id ?? null;
+        setDoctorId(id);
+        writeDoctorDashboardNavCache({ doctorId: id, snapshot: null, tokens: [] });
+      } finally {
+        if (!cancelled) setProfileLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [doctorId]);
 
   useEffect(() => {
     const onSession = () => {
       invalidateDoctorDashboardNavCache();
-      resolvedDoctorIdRef.current = null;
-      if (getAccessToken()) void loadToday();
+      setDoctorId(null);
+      if (getAccessToken()) setProfileLoading(true);
     };
     window.addEventListener('sehatnxt-session', onSession);
     return () => window.removeEventListener('sehatnxt-session', onSession);
-  }, [loadToday]);
+  }, []);
 
-  const queueDate = snapshot?.queue_date || todayIso();
+  const queueDate = snapshot?.queue_date || queueDay;
+
+  const initialLoading =
+    profileLoading || (!!doctorId && (isSupabaseConfigured ? dashLoading : restLoading));
+  const refreshingUi = isSupabaseConfigured ? refreshing : restLoading;
 
   useEffect(() => {
     if (!doctorId) return;
@@ -168,7 +187,7 @@ export default function DoctorDashboard() {
         if (wsDebounceRef.current) clearTimeout(wsDebounceRef.current);
         wsDebounceRef.current = setTimeout(() => {
           wsDebounceRef.current = null;
-          void loadToday();
+          void reloadQueue();
         }, WS_REFRESH_DEBOUNCE_MS);
       };
       ws.onerror = () => {};
@@ -182,7 +201,7 @@ export default function DoctorDashboard() {
       }
       if (ws && ws.readyState === WebSocket.OPEN) ws.close();
     };
-  }, [doctorId, queueDate, loadToday]);
+  }, [doctorId, queueDate, reloadQueue]);
 
   const current = snapshot?.current;
   const next = snapshot?.next_in_line;
@@ -219,7 +238,7 @@ export default function DoctorDashboard() {
       try {
         await patchTokenStatus(tokenId, status);
         window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-        void loadToday();
+          void reloadQueue();
       } catch (err) {
         setTokens(prevTokens);
         setSnapshot(prevSnapshot);
@@ -236,7 +255,7 @@ export default function DoctorDashboard() {
         try {
           await patchTokenStatus(tokenId, status);
           window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-          void loadToday();
+          void reloadQueue();
         } catch (err) {
           toast.error(getApiErrorDetail(err, 'Action failed'));
         }
@@ -259,7 +278,7 @@ export default function DoctorDashboard() {
       try {
         await patchTokenStatus(tokenId, status);
         window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-        void loadToday();
+          void reloadQueue();
       } catch (err) {
         setTokens(prevTokens);
         setSnapshot(prevSnapshot);
@@ -281,7 +300,7 @@ export default function DoctorDashboard() {
         try {
           await patchTokenStatus(tokenId, status, body);
           window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-          void loadToday();
+          void reloadQueue();
         } catch (err) {
           if (rethrowError) throw err;
           toast.error(getApiErrorDetail(err, 'Action failed'));
@@ -308,7 +327,7 @@ export default function DoctorDashboard() {
       try {
         await patchTokenStatus(tokenId, status, body);
         window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-        void loadToday();
+          void reloadQueue();
       } catch (err) {
         setTokens(prevTokens);
         setSnapshot(prevSnapshot);
@@ -323,7 +342,7 @@ export default function DoctorDashboard() {
     try {
       await patchTokenStatus(tokenId, status);
       window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-      void loadToday();
+          void reloadQueue();
     } catch (err) {
       toast.error(
         getApiErrorDetail(
@@ -339,7 +358,7 @@ export default function DoctorDashboard() {
   const onReorder = async (tokenId) => {
     try {
       await reorderQueueToken(tokenId);
-      void loadToday();
+          void reloadQueue();
       toast.success('Token shifted down');
     } catch (err) {
       toast.error(getApiErrorDetail(err, 'Could not shift token'));
@@ -352,7 +371,7 @@ export default function DoctorDashboard() {
     try {
       await deleteToken(tokenId);
       toast.success('Token cancelled');
-      void loadToday();
+          void reloadQueue();
     } catch (err) {
       toast.error(getApiErrorDetail(err, 'Could not cancel token'));
     }
@@ -385,12 +404,12 @@ export default function DoctorDashboard() {
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
-            onClick={() => loadToday()}
-            disabled={refreshing}
+            onClick={() => reloadQueue()}
+            disabled={refreshingUi}
             className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 shadow-sm hover:bg-slate-50 disabled:opacity-60"
           >
-            <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
-            {refreshing ? 'Refreshing…' : 'Refresh'}
+            <RefreshCw className={`h-4 w-4 ${refreshingUi ? 'animate-spin' : ''}`} />
+            {refreshingUi ? 'Refreshing…' : 'Refresh'}
           </button>
           <button
             type="button"

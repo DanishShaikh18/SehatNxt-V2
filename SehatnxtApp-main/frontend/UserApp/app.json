@@ -1,19 +1,25 @@
 {
   "expo": {
     "name": "Sehat Nxt",
-    "slug": "sec",
+    "slug": "sehatnxt-userapp",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/public/Sehatnxtlogo-app-icon.png",
+    "userInterfaceStyle": "automatic",
     "splash": {
       "image": "./assets/public/Sehatnxtlogo-app-icon.png",
       "resizeMode": "contain",
       "backgroundColor": "#ffffff"
     },
-    "scheme": "sec",
-    "userInterfaceStyle": "automatic",
+    "assetBundlePatterns": [
+      "**/*"
+    ],
     "ios": {
       "supportsTablet": true,
+      "bundleIdentifier": "com.sehatnxt.userapp",
+      "config": {
+        "googleMapsApiKey": "AIzaSyDrz3oiWMtkutaZHm5Ued3i3s6nlvP1BoE"
+      },
       "infoPlist": {
         "NSLocationWhenInUseUsageDescription": "Sehat Nxt uses your location to show nearby doctors and directions.",
         "NSAppTransportSecurity": {
@@ -22,6 +28,8 @@
       }
     },
     "android": {
+      "package": "com.sehatnxt.userapp",
+      "versionCode": 1,
       "usesCleartextTraffic": true,
       "adaptiveIcon": {
         "foregroundImage": "./assets/public/Sehatnxtlogo-app-icon.png",
@@ -29,16 +37,16 @@
       },
       "config": {
         "googleMaps": {
-          "apiKey": "AIzaSyCQku6wYz_lz0wpof_1MrWmOB3gBTafwQ0"
+          "apiKey": "AIzaSyDrz3oiWMtkutaZHm5Ued3i3s6nlvP1BoE"
         }
       },
       "permissions": [
         "ACCESS_COARSE_LOCATION",
         "ACCESS_FINE_LOCATION",
         "android.permission.ACCESS_COARSE_LOCATION",
-        "android.permission.ACCESS_FINE_LOCATION"
-      ],
-      "package": "com.anonymous.sec"
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.INTERNET"
+      ]
     },
     "web": {
       "favicon": "./assets/public/Sehatnxtlogo-app-icon.png"
@@ -56,9 +64,9 @@
     ],
     "extra": {
       "eas": {
-        "projectId": "5a272df6-ae5e-4f9f-a68b-645ad3c2cb3e"
+        "projectId": "03a6295c-b399-450b-aaf9-2b4af9c1f59e"
       }
     },
-    "owner": "sehat_nxt"
+    "owner": "ceokapil01"
   }
 }

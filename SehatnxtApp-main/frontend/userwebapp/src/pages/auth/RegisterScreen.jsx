@@ -5,6 +5,7 @@ import { Mail, Lock, Eye, EyeOff, User, Phone, Loader2, Smartphone } from 'lucid
 import { friendlyAuthErrorMessage, isAxiosNetworkError } from '../../services/api';
 // 's' ko 'S' se replace karein (Exactly match with filename in assets)
 import SehatLogo from "../../assets/public/Sehatnxtlogo.png";
+import AuthLegalNotice from '../../components/AuthLegalNotice';
 
 const RegisterScreen = () => {
   const navigate = useNavigate();
@@ -211,6 +212,8 @@ const RegisterScreen = () => {
             </button>
           </p>
         </div>
+
+        <AuthLegalNotice className="mt-5" />
 
         {/* Install Banner */}
         <div className="mt-8 p-4 border border-slate-100 bg-slate-50 rounded-2xl flex items-center justify-between">

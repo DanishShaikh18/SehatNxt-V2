@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Search, ChevronDown, MapPin, X, Loader2, Menu, Home, Calendar, User, ShieldCheck, FlaskConical, Pill, Activity, ArrowLeft } from 'lucide-react';
+import { Search, ChevronDown, MapPin, X, Loader2, Menu, Home, Calendar, User, ShieldCheck, FlaskConical, Pill, ArrowLeft, LifeBuoy } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { fetchBrowseDoctors, bookableDoctorFromBrowse, clinicSummaryFromBrowse } from '../services/booking';
@@ -41,16 +41,33 @@ const Header = ({ variant = 'home', title = '', subtitle = '', showBack = false,
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const isHomeVariant = variant === 'home';
   
-  // Sticky header scroll behavior
+  // Home header: scroll only swaps colors — never hide the location row on scroll, so
+  // header height stays fixed and scroll position cannot “bounce” (shake).
   const [scrolled, setScrolled] = useState(false);
 
   useEffect(() => {
-    const handleScroll = () => {
-      setScrolled(window.scrollY > 50);
+    if (!isHomeVariant) return;
+    const ENTER = 48;
+    const EXIT = 12;
+    let raf = 0;
+    const applyScrollState = () => {
+      const y = window.scrollY;
+      setScrolled((prev) => (prev ? y > EXIT : y > ENTER));
     };
-    window.addEventListener('scroll', handleScroll);
-    return () => window.removeEventListener('scroll', handleScroll);
-  }, []);
+    const onScroll = () => {
+      if (raf) return;
+      raf = window.requestAnimationFrame(() => {
+        raf = 0;
+        applyScrollState();
+      });
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    applyScrollState();
+    return () => {
+      window.removeEventListener('scroll', onScroll);
+      if (raf) window.cancelAnimationFrame(raf);
+    };
+  }, [isHomeVariant]);
 
   const locationLine = locationPermissionDenied
     ? 'HOME — Turn on location'
@@ -108,37 +125,53 @@ const Header = ({ variant = 'home', title = '', subtitle = '', showBack = false,
   return (
     <>
       {isHomeVariant ? (
-        <div className={`sticky top-0 left-0 right-0 z-40 transition-colors duration-300 ${scrolled || isFocused ? 'bg-white shadow-sm pb-3' : 'bg-[#4F8CFF] pb-4'} pt-4 px-4`}>
+        <div
+          className={`sticky top-0 left-0 right-0 z-40 pt-4 px-4 pb-3 transition-[background-color,box-shadow] duration-200 ease-out ${
+            scrolled || isFocused ? 'bg-white shadow-sm' : 'bg-[#4F8CFF]'
+          }`}
+        >
           {!isFocused && (
-            <div className={`flex flex-row items-center justify-between mb-3 ${scrolled ? 'hidden' : 'flex'}`}>
+            <div className="flex flex-row items-center justify-between mb-3 min-h-[52px]">
               <button
                 type="button"
                 onClick={() => setLocationModalOpen(true)}
-                className="flex-1 flex flex-col items-start bg-transparent border-none text-left cursor-pointer group shrink"
+                className="flex-1 flex flex-col items-start bg-transparent border-none text-left cursor-pointer group shrink min-w-0"
               >
-                <span className="text-[12px] font-semibold text-white/90 group-hover:text-white transition">
+                <span
+                  className={`text-[12px] font-semibold transition-colors ${
+                    scrolled ? 'text-slate-500 group-hover:text-slate-700' : 'text-white/90 group-hover:text-white'
+                  }`}
+                >
                   SehatNxt in
                 </span>
                 <div className="flex flex-row items-center mt-1 w-full min-w-0">
-                  <span className="text-white text-lg font-bold mr-1 truncate min-w-0 block">
+                  <span
+                    className={`text-lg font-bold mr-1 truncate min-w-0 block transition-colors ${
+                      scrolled ? 'text-slate-900' : 'text-white'
+                    }`}
+                  >
                     {locationLine}
                   </span>
-                  <ChevronDown size={16} color="white" className="shrink-0" />
+                  <ChevronDown size={16} className={`shrink-0 transition-colors ${scrolled ? 'text-slate-600' : 'text-white'}`} />
                 </div>
               </button>
 
               <button
                 onClick={() => setIsSidebarOpen(true)}
-                className="w-10 h-10 flex items-center justify-center rounded-full hover:bg-white/20 active:bg-white/30 transition-colors shrink-0 outline-none"
+                className={`w-10 h-10 flex items-center justify-center rounded-full transition-colors shrink-0 outline-none ${
+                  scrolled
+                    ? 'text-slate-800 hover:bg-slate-100 active:bg-slate-200'
+                    : 'text-white hover:bg-white/20 active:bg-white/30'
+                }`}
                 aria-label="Open menu"
               >
-                <Menu size={24} color="white" />
+                <Menu size={24} strokeWidth={2.5} />
               </button>
             </div>
           )}
 
-          <div className={`relative flex flex-col w-full mx-auto ${scrolled && !isFocused ? 'mt-1' : ''}`}>
-            <div className={`flex items-center rounded-xl px-3 h-12 shadow-sm transition ${isFocused ? 'bg-white border border-[#4F8CFF]' : 'bg-white border border-transparent'}`}>
+          <div className="relative flex flex-col w-full mx-auto">
+            <div className={`flex items-center rounded-xl px-3 h-12 shadow-sm transition-shadow ${isFocused ? 'bg-white border border-[#4F8CFF]' : 'bg-white border border-transparent'}`}>
               <Search size={20} className={isFocused ? 'text-[#4F8CFF]' : 'text-slate-500'} />
               <input
                 type="text"
@@ -301,12 +334,6 @@ const Header = ({ variant = 'home', title = '', subtitle = '', showBack = false,
                 label="Appointments" 
                 onClick={() => { setIsSidebarOpen(false); navigate('/appointments'); }} 
               />
-              <SidebarItem
-                icon={<Activity size={22} strokeWidth={2.5} />}
-                label="Live Tracking"
-                onClick={() => { setIsSidebarOpen(false); navigate('/tracking'); }}
-              />
-              
               <div className="w-[80%] mx-auto h-[1px] bg-slate-100 my-6" />
               
               <SidebarItem 
@@ -317,6 +344,12 @@ const Header = ({ variant = 'home', title = '', subtitle = '', showBack = false,
               
               <div className="w-[80%] mx-auto h-[1px] bg-slate-100 my-6" />
               
+              <p className="px-4 text-[11px] font-extrabold text-slate-400 uppercase tracking-widest mb-2">Help &amp; legal</p>
+              <SidebarItem 
+                icon={<LifeBuoy size={22} strokeWidth={2.5} />} 
+                label="Help & Support" 
+                onClick={() => { setIsSidebarOpen(false); navigate('/help'); }} 
+              />
               <SidebarItem 
                 icon={<ShieldCheck size={22} strokeWidth={2.5} />} 
                 label="Terms of Service" 

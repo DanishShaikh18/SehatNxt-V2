@@ -139,6 +139,14 @@ const ProfileScreen: React.FC = () => {
               <Ionicons name="chevron-forward" size={18} color="#CBD5E1" />
             </TouchableOpacity>
 
+            <TouchableOpacity style={styles.actionItem} onPress={() => navigation.navigate('HelpSupport')}>
+              <View style={[styles.iconBg, { backgroundColor: '#FFFBEB' }]}>
+                <Ionicons name="help-circle-outline" size={20} color="#D97706" />
+              </View>
+              <Text style={styles.actionText}>Help Center</Text>
+              <Ionicons name="chevron-forward" size={18} color="#CBD5E1" />
+            </TouchableOpacity>
+
             <TouchableOpacity style={styles.actionItem} onPress={() => navigation.navigate('Settings')}>
               <View style={[styles.iconBg, { backgroundColor: '#F8FAFC' }]}>
                 <Ionicons name="settings-outline" size={20} color="#64748B" />

@@ -1,7 +1,7 @@
 import React from 'react';
 import { User, ChevronRight } from 'lucide-react';
 
-const DoctorHomeCard = ({ doctor, onPress, showLiveQueueHint = false }) => {
+const DoctorHomeCard = ({ doctor, onPress }) => {
   const clinicName = doctor.clinic?.name ?? 'Clinic';
   
   return (
@@ -36,15 +36,6 @@ const DoctorHomeCard = ({ doctor, onPress, showLiveQueueHint = false }) => {
             <p className="text-[13px] text-slate-500 mt-0.5 truncate">
               {doctor.experience_years} yrs experience &middot; {clinicName}
             </p>
-            
-            {showLiveQueueHint && (
-              <div className="flex flex-row items-center mt-2.5 self-start px-2.5 py-1 rounded-md bg-[#ECFDF5] border border-[#A7F3D0] w-max">
-                <div className="w-1.5 h-1.5 rounded-full bg-[#059669] mr-1.5" />
-                <span className="text-[11px] font-bold text-[#065F46]">
-                  Live queue &middot; your visit
-                </span>
-              </div>
-            )}
           </div>
         </div>
 

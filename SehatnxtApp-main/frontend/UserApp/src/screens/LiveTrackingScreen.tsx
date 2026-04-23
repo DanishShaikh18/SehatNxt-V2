@@ -58,6 +58,21 @@ function statusLabel(status: string): string {
   }
 }
 
+function statusColor(status: string): string {
+  switch (status) {
+    case 'waiting':
+      return '#6B7280'; // grey
+    case 'arrived':
+      return '#EA580C'; // orange
+    case 'in_consultation':
+      return '#16A34A'; // green
+    case 'completed':
+      return '#111827'; // black-ish
+    default:
+      return '#6B7280';
+  }
+}
+
 function deriveCurrentServing(tokens: QueueTokenRow[]): number | null {
   const inC = tokens.find((t) => t.status === 'in_consultation');
   if (inC) return inC.token_number;
@@ -288,8 +303,7 @@ const LiveTrackingScreen = ({ navigation }: { navigation: { goBack: () => void }
   const quickUpdates = useMemo(() => {
     return sorted
       .filter((t) => t.status !== 'cancelled')
-      .slice(-6)
-      .reverse();
+      .slice(0, 6);
   }, [sorted]);
 
   if (loadingCtx) {
@@ -336,7 +350,7 @@ const LiveTrackingScreen = ({ navigation }: { navigation: { goBack: () => void }
       </View>
 
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
-        <TouchableOpacity style={styles.refreshRow} onPress={fetchQueueStatus} disabled={loadingQueue}>
+        <TouchableOpacity style={styles.refreshRow} onPress={() => void fetchQueueStatus()} disabled={loadingQueue}>
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>
             {loadingQueue ? (
               <ActivityIndicator size="small" color="#3B82F6" />
@@ -494,7 +508,7 @@ const LiveTrackingScreen = ({ navigation }: { navigation: { goBack: () => void }
               {quickUpdates.map((u) => (
                 <View key={u.id} style={styles.updateRow}>
                   <Text style={styles.updateToken}>#{u.token_number}</Text>
-                  <Text style={styles.updateStatus} numberOfLines={1}>
+                  <Text style={[styles.updateStatus, { color: statusColor(u.status) }]} numberOfLines={1}>
                     {statusLabel(u.status)}
                   </Text>
                 </View>

@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import apiService from '../services/api';
 import { Calendar, LogIn, ArrowRight, Loader2, Search } from 'lucide-react';
+import { saveQueueTrackingSession } from '../services/queueTrackingStorage';
 
 function formatApptDate(iso) {
   try {
@@ -15,6 +16,12 @@ function formatApptDate(iso) {
 
 function formatStatus(s) {
   return s.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function normalizeQueueDate(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'string') return raw.slice(0, 10);
+  return null;
 }
 
 const AppointmentsScreen = () => {
@@ -124,7 +131,21 @@ const AppointmentsScreen = () => {
         ) : (
           <div className="flex flex-col gap-3 mt-2">
             {items.map((row) => (
-              <div key={row.id} className="bg-white rounded-3xl p-5 border border-slate-100 shadow-sm transition hover:shadow-md">
+              <button
+                key={row.id}
+                type="button"
+                onClick={async () => {
+                  const payload = {
+                    doctorId: row.doctor_id,
+                    queueDate: normalizeQueueDate(row.date),
+                    doctorName: row.doctor_name ?? 'Doctor',
+                    myTokenNumber: Number(row.token_number ?? 0),
+                  };
+                  await saveQueueTrackingSession(payload);
+                  navigate('/tracking', { state: payload });
+                }}
+                className="w-full text-left bg-white rounded-3xl p-5 border border-slate-100 shadow-sm transition hover:shadow-md"
+              >
                 <div className="flex flex-row justify-between items-center">
                   <h3 className="text-[17px] font-extrabold text-slate-900 flex-1 mr-2">{row.doctor_name ?? 'Doctor'}</h3>
                   <div className="bg-blue-50 px-3 py-1 rounded-xl">
@@ -140,7 +161,7 @@ const AppointmentsScreen = () => {
                      {formatStatus(row.status)}
                    </span>
                 </div>
-              </div>
+              </button>
             ))}
           </div>
         )}

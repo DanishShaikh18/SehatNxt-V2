@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import ProtectedRoute from '../components/ProtectedRoute';
 import Header from '../components/Header';
 import { useAuth } from '../context/AuthContext';
-import { User, LogOut, ChevronRight, Stethoscope, Calendar, Settings, ShieldCheck, CreditCard } from 'lucide-react';
+import { User, LogOut, ChevronRight, Stethoscope, Calendar, Settings, ShieldCheck, CreditCard, CircleHelp } from 'lucide-react';
 
 const ProfileScreen = () => {
   const navigate = useNavigate();
@@ -101,6 +101,18 @@ const ProfileScreen = () => {
                 <Calendar size={20} className="text-green-600" />
               </div>
               <span className="flex-1 ml-4 text-left text-[15px] font-bold text-slate-800">My Appointments</span>
+              <ChevronRight size={18} className="text-slate-300" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => navigate('/help')}
+              className="w-full flex flex-row items-center bg-white p-4 rounded-2xl mb-3 border border-slate-100 hover:shadow-md transition group"
+            >
+              <div className="w-10 h-10 rounded-xl bg-amber-50 flex justify-center items-center group-hover:scale-105 transition">
+                <CircleHelp size={20} className="text-amber-600" />
+              </div>
+              <span className="flex-1 ml-4 text-left text-[15px] font-bold text-slate-800">Help Center</span>
               <ChevronRight size={18} className="text-slate-300" />
             </button>
 

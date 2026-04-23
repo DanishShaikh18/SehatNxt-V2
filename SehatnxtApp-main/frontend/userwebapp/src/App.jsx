@@ -18,6 +18,7 @@ import LabTestScreen from './pages/LabTestScreen';
 import MedicineScreen from './pages/MedicineScreen';
 import TermsScreen from './pages/TermsScreen';
 import PrivacyScreen from './pages/PrivacyScreen';
+import HelpandSupport from './pages/HelpandSupport';
 
 import LoginScreen from './pages/auth/LoginScreen';
 import RegisterScreen from './pages/auth/RegisterScreen';
@@ -39,6 +40,10 @@ export default function App() {
               <Route path="/register" element={<RegisterScreen />} />
               <Route path="/complete-profile" element={<CompleteProfileScreen />} />
 
+              {/* Public legal (linked from auth screens) */}
+              <Route path="/terms" element={<TermsScreen />} />
+              <Route path="/privacy" element={<PrivacyScreen />} />
+
               {/* Protected Main Routes */}
               <Route path="/" element={<ProtectedRoute><HomeScreen /></ProtectedRoute>} />
               <Route path="/doctors" element={<ProtectedRoute><DoctorsScreen /></ProtectedRoute>} />
@@ -54,8 +59,7 @@ export default function App() {
               <Route path="/profile" element={<ProtectedRoute><ProfileScreen /></ProtectedRoute>} />
               <Route path="/settings" element={<ProtectedRoute><SettingsScreen /></ProtectedRoute>} />
               <Route path="/coming-soon" element={<ProtectedRoute><ComingSoonScreen /></ProtectedRoute>} />
-              <Route path="/terms" element={<ProtectedRoute><TermsScreen /></ProtectedRoute>} />
-              <Route path="/privacy" element={<ProtectedRoute><PrivacyScreen /></ProtectedRoute>} />
+              <Route path="/help" element={<ProtectedRoute><HelpandSupport /></ProtectedRoute>} />
             </Routes>
           </main>
         </div>

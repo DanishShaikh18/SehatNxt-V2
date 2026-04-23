@@ -90,13 +90,13 @@ const SettingsScreen = () => {
                         icon="help-circle-outline"
                         title="Help Center"
                         color="#16A34A"
-                        onPress={() => Alert.alert('Help', 'Our support team is available 24/7.')}
+                        onPress={() => navigation.navigate('HelpSupport')}
                     />
                     <SettingItem
                         icon="document-text-outline"
                         title="Privacy Policy"
                         color="#64748B"
-                        onPress={() => Alert.alert('Policy', 'Your data is encrypted and secure.')}
+                        onPress={() => navigation.navigate('PrivacyPolicy')}
                     />
                     <SettingItem
                         icon="star-outline"

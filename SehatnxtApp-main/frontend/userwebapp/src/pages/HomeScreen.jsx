@@ -36,6 +36,7 @@ const HomeScreen = () => {
     const [doctors, setDoctors] = useState([]);
     const [doctorsLoading, setDoctorsLoading] = useState(true);
     const [doctorsError, setDoctorsError] = useState(null);
+    const [visibleDoctorsCount, setVisibleDoctorsCount] = useState(3);
 
     const loadDoctors = useCallback(async () => {
         setDoctorsLoading(true);
@@ -60,6 +61,12 @@ const HomeScreen = () => {
         const timer = setTimeout(loadDoctors, 400);
         return () => clearTimeout(timer);
     }, [homeSearch, homeSpecialty, loadDoctors]);
+
+    useEffect(() => {
+        setVisibleDoctorsCount(3);
+    }, [homeSearch, homeSpecialty, doctors.length]);
+
+    const doctorsToRender = doctors.slice(0, visibleDoctorsCount);
 
     return (
         <div className="min-h-screen bg-slate-50">
@@ -99,7 +106,7 @@ const HomeScreen = () => {
                         </div>
                     ) : (
                         <div className="space-y-3 md:space-y-0 md:grid md:grid-cols-2 lg:grid-cols-3 gap-4">
-                            {doctors.map((d) => (
+                            {doctorsToRender.map((d) => (
                                 <DoctorHomeCard
                                     key={d.id}
                                     doctor={d}
@@ -111,17 +118,20 @@ const HomeScreen = () => {
                                             },
                                         })
                                     }
-                                    showLiveQueueHint={d.full_name?.toLowerCase().includes('mrinal')}
                                 />
                             ))}
                         </div>
                     )}
 
                     {/* See All Button */}
-                    {!doctorsLoading && doctors.length > 0 && (
+                    {!doctorsLoading && doctors.length > visibleDoctorsCount && (
                         <div className="mt-8 flex justify-center">
-                            <button className="px-8 py-2.5 bg-[#EEF2FF] text-[#3B82F6] font-[800] text-[15px] rounded-2xl hover:bg-blue-100 transition shadow-sm">
-                                See all
+                            <button
+                                type="button"
+                                onClick={() => setVisibleDoctorsCount((count) => count + 10)}
+                                className="px-8 py-2.5 bg-[#EEF2FF] text-[#3B82F6] font-[800] text-[15px] rounded-2xl hover:bg-blue-100 transition shadow-sm"
+                            >
+                                See more
                             </button>
                         </div>
                     )}

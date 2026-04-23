@@ -173,7 +173,7 @@ const DoctorDetailsScreen = () => {
     ? doctor.working_days.join(', ') : '—';
   const scheduleHint = formatDailySchedule(doctor.daily_schedule);
   const scheduleLines = scheduleHint.split('\n').map((s) => s.trim()).filter(Boolean);
-  const about = `${doctor.full_name} is a ${doctor.specialization} with ${doctor.qualification}. ${doctor.experience_years}+ years experience. Medical council registration: ${doctor.registration_number}.`;
+  const about = `${doctor.full_name} is a ${doctor.specialization} with ${doctor.qualification}. ${doctor.experience_years}+ years experience.`;
   const ratingDisplay =
     doctor.rating != null && doctor.rating !== ''
       ? String(doctor.rating)
@@ -248,7 +248,7 @@ const DoctorDetailsScreen = () => {
                 <div className="flex flex-row items-center bg-green-50 px-3 py-1.5 rounded-full mt-4 border border-green-100 max-w-full">
                   <CheckCircle size={14} className="text-green-600 shrink-0" />
                   <span className="text-[10px] md:text-xs font-bold text-green-800 ml-1.5 truncate">
-                    Reg: {doctor.registration_number}
+                    Verified doctor
                   </span>
                 </div>
               </div>
