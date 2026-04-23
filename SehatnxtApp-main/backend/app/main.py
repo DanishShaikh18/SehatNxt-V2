@@ -64,7 +64,7 @@ app = FastAPI(
 # Optimized for DigitalOcean + Vercel Production
 origins = [
     "https://www.sehatnxt.com",
-    "http://www.localhost:3000",         
+    "http://localhost:3000/",         
     "https://sehatnxt-app.vercel.app",  # Doctor Web App (Vercel)
     "https://sehatnxt.com",             # Main Domain
     "https://api.sehatnxt.com",
