@@ -15,7 +15,11 @@ import { toast } from 'sonner';
 import { getAccessToken } from '@/services/api';
 import { resolveClinicId, readPersistedClinicIdFromStorage } from '@/services/userProfile';
 import { useClinicData } from '@/context/GlobalDataContext';
-import { getApiErrorDetail, isConnectionFailure } from '@/lib/apiError';
+import {
+  getApiErrorDetail,
+  isBenignQueueCompleteDuplicateError,
+  isConnectionFailure,
+} from '@/lib/apiError';
 import { isUuidString } from '@/lib/dateLocal';
 import { useUserRole } from '@/context/UserRoleContext';
 import DoctorDashboard from '@/pages/dashboard/DoctorDashboard';
@@ -728,6 +732,25 @@ export default function QueueManagement() {
       }
 
       if (status === 'in_consultation' || status === 'completed') {
+        if (status === 'completed') {
+          const rowEarly = liveRows.find((r) => sameTokenId(r.id, tokenId));
+          const stEarly = String(rowEarly?.status ?? '').toLowerCase();
+          if (!rowEarly) {
+            if (completedRows.some((r) => sameTokenId(r.id, tokenId))) {
+              return;
+            }
+            void maybeRefreshAfterMutation();
+            return;
+          }
+          if (stEarly === 'completed') {
+            return;
+          }
+          if (stEarly !== 'in_consultation') {
+            toast.message('End consultation is only available when the visit is in consultation.');
+            return;
+          }
+        }
+
         pendingActionsRef.current.add(tid);
         const prevLiveRows = structuredClone(liveRows);
         const prevStats = queueStats ? structuredClone(queueStats) : null;
@@ -787,6 +810,14 @@ export default function QueueManagement() {
           maybeRefreshAfterMutation();
           toast.success('Token updated');
         } catch (err) {
+          if (status === 'completed' && isBenignQueueCompleteDuplicateError(err)) {
+            clearPendingUnlock(tid);
+            pendingActionsRef.current.delete(tid);
+            window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+            maybeRefreshAfterMutation();
+            removeLoadingId(tid);
+            return;
+          }
           clearPendingUnlock(tid);
           pendingActionsRef.current.delete(tid);
           setLiveRows(prevLiveRows);

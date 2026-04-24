@@ -24,6 +24,7 @@ export default function EndConsultationSplit({
   /** Whole split control — menu aligns flush under this box */
   const rootRef = useRef(null);
   const menuRef = useRef(null);
+  const endingRef = useRef(false);
   const [menuRect, setMenuRect] = useState(null);
 
   const updateMenuPosition = useCallback(() => {
@@ -75,18 +76,22 @@ export default function EndConsultationSplit({
   }, []);
 
   const submitFollowUp = useCallback(async () => {
+    if (busy || endingRef.current) return;
+    endingRef.current = true;
     const payload = { is_follow_up: true };
     if (followUpDate) payload.follow_up_date = followUpDate;
     const ins = followUpInstructions.trim();
     if (ins) payload.follow_up_instructions = ins;
     try {
-      await onEndWithFollowUp(payload);
+      await Promise.resolve(onEndWithFollowUp(payload));
       closeModal();
       setMenuOpen(false);
     } catch (err) {
       toast.error(getApiErrorDetail(err, 'Could not save follow-up. Try again.'));
+    } finally {
+      endingRef.current = false;
     }
-  }, [followUpDate, followUpInstructions, onEndWithFollowUp, closeModal]);
+  }, [busy, followUpDate, followUpInstructions, onEndWithFollowUp, closeModal]);
 
   const menuPortal =
     menuOpen &&
@@ -127,9 +132,19 @@ export default function EndConsultationSplit({
           <button
             type="button"
             disabled={disabled || busy}
-            onClick={() => {
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (disabled || busy || endingRef.current) return;
+              endingRef.current = true;
               setMenuOpen(false);
-              void onEndNormal();
+              Promise.resolve(onEndNormal())
+                .catch(() => {
+                  /* parent toast / rethrow handled in runStatus */
+                })
+                .finally(() => {
+                  endingRef.current = false;
+                });
             }}
             className={`min-w-0 flex-1 bg-slate-900 font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 ${compact ? 'py-2 text-xs' : 'py-3 text-sm'}`}
           >
