@@ -1,12 +1,14 @@
 "use client";
-import { useEffect, useMemo, useState } from 'react';
-import { Loader2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchAvailableSlots } from '@/services/clinicApi';
 import { slotHasServerBreakFlag } from '@/lib/slotScheduledBreaks';
 import { getApiErrorDetail } from '@/lib/apiError';
+import { todayLocalYyyyMmDd } from '@/lib/dateLocal';
 import { toast } from 'sonner';
 
 const PERIODS = ['Morning', 'Afternoon', 'Evening', 'Night'];
+
+const emptyGrouped = () => Object.fromEntries(PERIODS.map((p) => [p, []]));
 
 function formatTime12(raw) {
   if (!raw) return '—';
@@ -18,51 +20,177 @@ function formatTime12(raw) {
     : dt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
 }
 
+function addDaysIso(isoYyyyMmDd, deltaDays) {
+  const d = new Date(`${isoYyyyMmDd}T12:00:00`);
+  if (Number.isNaN(d.getTime())) return isoYyyyMmDd;
+  d.setDate(d.getDate() + deltaDays);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function cacheKey(doctorId, queueDate, clinicId) {
+  return `${doctorId}|${queueDate}|${clinicId ?? ''}`;
+}
+
+function SlotGridSkeleton() {
+  return (
+    <div className="space-y-6">
+      <div className="h-4 w-28 animate-pulse rounded bg-slate-200" />
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+        {Array.from({ length: 15 }, (_, i) => (
+          <div
+            key={i}
+            className="h-[72px] animate-pulse rounded-2xl bg-slate-200/80"
+            style={{ animationDelay: `${(i % 5) * 40}ms` }}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /**
  * Slots grouped by Morning / Afternoon / Evening / Night (API + fallback).
  * onPickAvailable({ type: 'walkin', slot })
+ *
+ * - In-memory cache + in-flight dedupe (instant when revisiting date/doctor).
+ * - Prefetches today + next 2 calendar days when doctor + clinic are known.
  */
 export default function QueueSlotBoard({ doctorId, queueDate, selectedSlotId, onPickAvailable, clinicId = null }) {
-  const [grouped, setGrouped] = useState(() =>
-    Object.fromEntries(PERIODS.map((p) => [p, []])),
-  );
+  const [grouped, setGrouped] = useState(() => emptyGrouped());
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState(null);
+
+  const cacheRef = useRef(new Map());
+  const inflightRef = useRef(new Map());
+
+  const loadSlots = useCallback(
+    async (dateIso, { silent = false } = {}) => {
+      if (!doctorId || !dateIso) return null;
+      const key = cacheKey(doctorId, dateIso, clinicId);
+      if (cacheRef.current.has(key)) {
+        return cacheRef.current.get(key);
+      }
+      let p = inflightRef.current.get(key);
+      if (!p) {
+        p = fetchAvailableSlots(doctorId, dateIso, { clinicId })
+          .then((res) => {
+            const g = res?.grouped && typeof res.grouped === 'object' ? res.grouped : emptyGrouped();
+            cacheRef.current.set(key, g);
+            return g;
+          })
+          .catch((err) => {
+            inflightRef.current.delete(key);
+            throw err;
+          })
+          .finally(() => {
+            inflightRef.current.delete(key);
+          });
+        inflightRef.current.set(key, p);
+      }
+      try {
+        return await p;
+      } catch (err) {
+        if (!silent) throw err;
+        return null;
+      }
+    },
+    [doctorId, clinicId],
+  );
+
+  /** Prefetch rolling 3 days (today local +2) for snappy date switches. */
+  useEffect(() => {
+    if (!doctorId || !clinicId) return;
+    const t0 = todayLocalYyyyMmDd();
+    const dates = [t0, addDaysIso(t0, 1), addDaysIso(t0, 2)];
+    for (const iso of dates) {
+      if (iso === queueDate) continue;
+      void loadSlots(iso, { silent: true }).catch(() => {});
+    }
+  }, [doctorId, clinicId, loadSlots, queueDate]);
 
   useEffect(() => {
     if (!doctorId || !queueDate) {
-      setGrouped(Object.fromEntries(PERIODS.map((p) => [p, []])));
+      setGrouped(emptyGrouped());
+      setLoading(false);
+      setLoadError(null);
       return;
     }
+
     let cancelled = false;
-    (async () => {
+    const key = cacheKey(doctorId, queueDate, clinicId);
+    const cached = cacheRef.current.get(key);
+
+    if (cached) {
+      setGrouped(cached);
+      setLoading(false);
+      setLoadError(null);
+    } else {
       setLoading(true);
+      setLoadError(null);
+    }
+
+    (async () => {
       try {
-        const res = await fetchAvailableSlots(doctorId, queueDate, { clinicId });
-        if (!cancelled) setGrouped(res.grouped);
+        const g = await loadSlots(queueDate);
+        if (cancelled || !g) return;
+        setGrouped(g);
+        setLoadError(null);
       } catch (err) {
-        if (!cancelled) {
-          setGrouped(Object.fromEntries(PERIODS.map((p) => [p, []])));
-          toast.error(getApiErrorDetail(err, 'Could not load slots'));
-        }
+        if (cancelled) return;
+        if (!cached) setGrouped(emptyGrouped());
+        setLoadError(getApiErrorDetail(err, 'Could not load slots'));
       } finally {
         if (!cancelled) setLoading(false);
       }
     })();
+
     return () => {
       cancelled = true;
     };
-  }, [doctorId, queueDate, clinicId]);
+  }, [doctorId, queueDate, clinicId, loadSlots]);
 
   const totalSlots = useMemo(
     () => PERIODS.reduce((n, p) => n + (grouped[p]?.length || 0), 0),
     [grouped],
   );
 
-  if (loading) {
+  const retry = () => {
+    if (!doctorId || !queueDate) return;
+    const key = cacheKey(doctorId, queueDate, clinicId);
+    cacheRef.current.delete(key);
+    setLoadError(null);
+    setLoading(true);
+    void (async () => {
+      try {
+        const g = await loadSlots(queueDate);
+        if (g) setGrouped(g);
+      } catch (err) {
+        setLoadError(getApiErrorDetail(err, 'Could not load slots'));
+        toast.error(getApiErrorDetail(err, 'Could not load slots'));
+      } finally {
+        setLoading(false);
+      }
+    })();
+  };
+
+  if (loading && totalSlots === 0 && !loadError) {
+    return <SlotGridSkeleton />;
+  }
+
+  if (loadError && totalSlots === 0) {
     return (
-      <div className="flex min-h-[200px] items-center justify-center gap-2 rounded-2xl border border-dashed border-slate-200 bg-slate-50">
-        <Loader2 className="h-6 w-6 animate-spin text-blue-600" />
-        <span className="text-sm font-medium text-slate-600">Loading slots…</span>
+      <div className="flex min-h-[200px] flex-col items-center justify-center gap-4 rounded-2xl border border-dashed border-rose-200 bg-rose-50/50 px-4 py-8">
+        <p className="text-center text-sm font-medium text-rose-800">{loadError}</p>
+        <button
+          type="button"
+          onClick={retry}
+          className="rounded-2xl bg-[#2563eb] px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-blue-700"
+        >
+          Retry
+        </button>
       </div>
     );
   }
@@ -79,7 +207,10 @@ export default function QueueSlotBoard({ doctorId, queueDate, selectedSlotId, on
   }
 
   return (
-    <div className="space-y-10">
+    <div className="relative space-y-10">
+      {loading && (
+        <div className="pointer-events-none absolute right-0 top-0 z-10 h-2 w-2 animate-pulse rounded-full bg-blue-500 shadow-[0_0_8px_rgba(37,99,235,0.8)]" title="Refreshing slots…" />
+      )}
       {PERIODS.map((period) => {
         const slots = grouped[period] || [];
         if (slots.length === 0) return null;

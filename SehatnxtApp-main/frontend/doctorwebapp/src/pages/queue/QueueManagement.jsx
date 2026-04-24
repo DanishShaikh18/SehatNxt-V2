@@ -184,11 +184,23 @@ export default function QueueManagement() {
     followUpOnly: showFollowUpOnly,
   });
 
+  /** Refs avoid stale closures; updated every render. */
+  const queueStreamConnectedRef = useRef(false);
+  queueStreamConnectedRef.current = Boolean(queueStream.isConnected);
+  const filterDoctorAllRef = useRef(false);
+  filterDoctorAllRef.current = filterDoctorId === 'all';
+
   const refreshQueueData = useCallback(
-    async (mode = 'foreground') => {
+    async (mode = 'foreground', opts = {}) => {
+      const force = opts.force === true;
       if (!getAccessToken() || !clinicId) return;
       const key = queueManagementCacheKey(clinicId, queueDate, filterDoctorId);
       const background = mode === 'background';
+
+      /** SSE already pushes aggregate queue — background snapshot only duplicates work + abort noise. */
+      if (background && !force && filterDoctorId === 'all' && queueStreamConnectedRef.current) {
+        return;
+      }
 
       if (abortRef.current) {
         abortRef.current.abort();
@@ -372,6 +384,12 @@ export default function QueueManagement() {
     [clinicId, queueDate, filterDoctorId, showFollowUpOnly, doctorOptions, cache, refetchDashRpc],
   );
 
+  /** After row mutations: skip REST refresh when aggregate SSE is live (next tick confirms). */
+  const maybeRefreshAfterMutation = useCallback(() => {
+    if (filterDoctorId === 'all' && queueStreamConnectedRef.current) return;
+    void refreshQueueData('background');
+  }, [filterDoctorId, refreshQueueData]);
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -496,6 +514,7 @@ export default function QueueManagement() {
 
   useEffect(() => {
     const onQueueChanged = () => {
+      if (filterDoctorAllRef.current && queueStreamConnectedRef.current) return;
       void refreshQueueData('background');
     };
     window.addEventListener('sehatnxt-queue-changed', onQueueChanged);
@@ -617,7 +636,7 @@ export default function QueueManagement() {
         await patchTokenStatus(tokenId, status);
         releaseRowActionBusy(tokenId);
         window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-        void refreshQueueData('background');
+        maybeRefreshAfterMutation();
         toast.success('Token updated');
       } catch (err) {
         releaseRowActionBusy(tokenId);
@@ -635,8 +654,17 @@ export default function QueueManagement() {
 
     if (status === 'in_consultation' || status === 'completed') {
       const prevLiveRows = liveRows.map((r) => ({ ...r }));
+      const prevStats = queueStats ? { ...queueStats } : null;
       if (status === 'completed') {
         setLiveRows((rows) => rows.filter((r) => !sameTokenId(r.id, tokenId)));
+        setQueueStats((s) => {
+          if (!s) return s;
+          return {
+            ...s,
+            active: Math.max(0, Number(s.active ?? 0) - 1),
+            completed: Number(s.completed ?? 0) + 1,
+          };
+        });
       } else {
         setLiveRows((rows) =>
           rows.map((r) =>
@@ -666,23 +694,30 @@ export default function QueueManagement() {
         );
         releaseRowActionBusy(tokenId);
         window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-        void refreshQueueData('background');
+        maybeRefreshAfterMutation();
         toast.success('Token updated');
       } catch (err) {
         releaseRowActionBusy(tokenId);
         setLiveRows(prevLiveRows);
+        if (prevStats) setQueueStats(prevStats);
         if (rethrowError) throw err;
         toast.error(getApiErrorDetail(err, 'Could not update token'));
       }
       return;
     }
 
+    const prevLiveRowsGeneric = liveRows.map((r) => ({ ...r }));
     setActionBusyId(tokenId);
+    setLiveRows((rows) =>
+      rows.map((r) => (sameTokenId(r.id, tokenId) ? { ...r, status } : r)),
+    );
     try {
       await patchTokenStatus(tokenId, status);
-      void refreshQueueData('background');
+      window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+      maybeRefreshAfterMutation();
       toast.success('Token updated');
     } catch (err) {
+      setLiveRows(prevLiveRowsGeneric);
       toast.error(
         getApiErrorDetail(
           err,
@@ -696,14 +731,38 @@ export default function QueueManagement() {
     }
   };
 
+  const mergeReorderIntoRow = (row, res) => {
+    if (!res || typeof res !== 'object') return row;
+    const next = { ...row };
+    const st = res.slot_start_time ?? res.slotStartTime;
+    const en = res.slot_end_time ?? res.slotEndTime;
+    const sid = res.slot_id ?? res.slotId;
+    if (sid != null) next.slot_id = String(sid);
+    if (st != null) {
+      const raw = String(st);
+      next.slot_start_time = raw.includes('T') ? formatTime12(raw) : raw.slice(0, 5);
+    }
+    if (en != null) {
+      const raw = String(en);
+      next.slot_end_time = raw.includes('T') ? formatTime12(raw) : raw.slice(0, 5);
+    }
+    return next;
+  };
+
   const runShift = async (tokenId) => {
+    const prevLiveRows = liveRows.map((r) => ({ ...r }));
     setActionBusyId(tokenId);
     try {
       const res = await reorderQueueToken(tokenId);
-      void refreshQueueData('background');
+      setLiveRows((rows) =>
+        rows.map((r) => (sameTokenId(r.id, tokenId) ? mergeReorderIntoRow(r, res) : r)),
+      );
+      window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+      maybeRefreshAfterMutation();
       const toTime = res?.slot_start_time ? ` to ${formatTime12(res.slot_start_time)}` : '';
       toast.success(`Token shifted${toTime}`);
     } catch (err) {
+      setLiveRows(prevLiveRows);
       toast.error(getApiErrorDetail(err, 'Could not shift token'));
     } finally {
       setActionBusyId(null);
@@ -713,12 +772,29 @@ export default function QueueManagement() {
   const runCancel = async (tokenId) => {
     const ok = window.confirm('Cancel this token?');
     if (!ok) return;
+    const prevLiveRows = liveRows.map((r) => ({ ...r }));
+    const prevStats = queueStats ? { ...queueStats } : null;
+    const target = liveRows.find((r) => sameTokenId(r.id, tokenId));
+    const st = String(target?.status || '').toLowerCase();
+    const wasActive = st === 'waiting' || st === 'arrived' || st === 'in_consultation';
+
     setActionBusyId(tokenId);
+    setLiveRows((rows) => rows.filter((r) => !sameTokenId(r.id, tokenId)));
+    setQueueStats((s) => {
+      if (!s) return s;
+      const total = Math.max(0, Number(s.total ?? 0) - 1);
+      const active = wasActive ? Math.max(0, Number(s.active ?? 0) - 1) : Number(s.active ?? 0);
+      return { ...s, total, active };
+    });
+
     try {
       await deleteToken(tokenId);
-      await refreshQueueData('background');
+      window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+      maybeRefreshAfterMutation();
       toast.success('Token cancelled');
     } catch (err) {
+      setLiveRows(prevLiveRows);
+      if (prevStats) setQueueStats(prevStats);
       toast.error(getApiErrorDetail(err, 'Could not cancel token'));
     } finally {
       setActionBusyId(null);
@@ -751,7 +827,7 @@ export default function QueueManagement() {
           <button
             type="button"
             onClick={() => {
-              void refreshQueueData('background');
+              void refreshQueueData('background', { force: true });
               if (canReadClinicRoster) void loadApiMembers();
               else void loadBookable();
             }}
