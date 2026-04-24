@@ -31,6 +31,9 @@ export function clearTokens() {
  */
 const baseURL = 'https://sehat-nxt-backend-7vqsn.ondigitalocean.app';
 
+/** Same origin as axios; used by EventSource (queue SSE) which cannot use interceptors. */
+export const API_BASE_URL = baseURL;
+
 console.log('[Sehatnxt] API Forced to:', baseURL);
 
 // Axios Instance Create

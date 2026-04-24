@@ -37,6 +37,7 @@ import {
   deleteToken,
 } from '@/services/clinicApi';
 import { useDashboardData } from '@/hooks/useDashboardData';
+import { useQueueStream } from '@/hooks/useQueueStream';
 import { followupsToCompletedRows } from '@/lib/dashboardRpcMap';
 import { isSupabaseConfigured } from '@/lib/supabaseClient';
 import EndConsultationSplit from '@/components/queue/EndConsultationSplit';
@@ -176,6 +177,12 @@ export default function QueueManagement() {
     [filterDoctorId],
   );
   const { refetch: refetchDashRpc } = useDashboardData(rpcDoctorFilterId, queueDate);
+
+  const sseAllDoctors = filterDoctorId === 'all';
+  const queueStream = useQueueStream(sseAllDoctors ? clinicId : null, {
+    queueDate,
+    followUpOnly: showFollowUpOnly,
+  });
 
   const refreshQueueData = useCallback(
     async (mode = 'foreground') => {
@@ -400,6 +407,24 @@ export default function QueueManagement() {
     const snap = cache.get(key);
     const navKey = pageNavKeys.queueManagement(String(clinicId), queueDate, filterDoctorId);
     const navSnap = readPageNavCache(navKey);
+
+    /** All-doctors view: SSE delivers updates — only hydrate from cache; no snapshot polling. */
+    if (sseAllDoctors) {
+      if (snap) {
+        setQueueStats(snap.stats);
+        setLiveRows(snap.rows);
+        setStatsLoading(false);
+      } else if (navSnap?.stats != null && Array.isArray(navSnap.rows)) {
+        setQueueStats(navSnap.stats);
+        setLiveRows(navSnap.rows);
+        cache.set(key, navSnap.stats, navSnap.rows);
+        setStatsLoading(false);
+      } else {
+        setStatsLoading(true);
+      }
+      return;
+    }
+
     if (snap) {
       setQueueStats(snap.stats);
       setLiveRows(snap.rows);
@@ -415,6 +440,59 @@ export default function QueueManagement() {
       void refreshQueueData('foreground');
     }
   }, [clinicId, queueDate, filterDoctorId, cache, refreshQueueData]);
+
+  /** Apply SSE payload (aggregate view) + same completed-table fallback as snapshot. */
+  useEffect(() => {
+    if (!sseAllDoctors || !clinicId || !queueStream.data) return;
+
+    const run = async () => {
+      const statsData = queueStream.data.stats || {};
+      const list = Array.isArray(queueStream.data.live) ? queueStream.data.live : [];
+      let doneList = Array.isArray(queueStream.data.completed) ? queueStream.data.completed : [];
+
+      const completedCount = Number(statsData?.completed ?? 0);
+      const needDoctorQueueFallback =
+        doneList.length === 0 &&
+        completedCount > 0 &&
+        doctorOptions.some((d) => isUuid(d.id));
+
+      if (needDoctorQueueFallback) {
+        const doctorIds = doctorOptions.map((d) => d.id).filter((id) => isUuid(id));
+        try {
+          let merged = await fetchCompletedQueueByDoctorQueues(queueDate, doctorIds);
+          if (showFollowUpOnly) {
+            merged = merged.filter((r) => rowIsFollowUp(r));
+          }
+          doneList = merged;
+        } catch (err) {
+          console.warn('[QueueManagement] SSE completed fallback failed:', err);
+        }
+      }
+
+      const key = queueManagementCacheKey(clinicId, queueDate, filterDoctorId);
+      setQueueStats(statsData);
+      setLiveRows(list);
+      setCompletedRows(doneList);
+      cache.set(key, statsData, list);
+      writePageNavCache(pageNavKeys.queueManagement(String(clinicId), queueDate, filterDoctorId), {
+        stats: statsData,
+        rows: list,
+      });
+      setStatsLoading(false);
+      setBgRefreshing(false);
+    };
+
+    void run();
+  }, [
+    sseAllDoctors,
+    clinicId,
+    filterDoctorId,
+    queueDate,
+    queueStream.data,
+    doctorOptions,
+    showFollowUpOnly,
+    cache,
+  ]);
 
   useEffect(() => {
     const onQueueChanged = () => {
@@ -719,7 +797,16 @@ export default function QueueManagement() {
           </div>
         </label>
         <p className="text-xs font-medium text-slate-500 sm:max-w-md sm:text-right">
-          Metrics from <code className="text-[11px]">/api/v1/queue/stats</code>. Staff from clinic members API.
+          {sseAllDoctors ? (
+            <>
+              All-doctors metrics stream via{' '}
+              <code className="text-[11px]">/queue/stream</code> (SSE). Per-doctor view uses the REST/RPC APIs.
+            </>
+          ) : (
+            <>
+              Metrics from <code className="text-[11px]">/api/v1/queue/stats</code>. Staff from clinic members API.
+            </>
+          )}
         </p>
       </div>
 
@@ -797,6 +884,15 @@ export default function QueueManagement() {
         <div className="flex items-center justify-between gap-3 border-b border-slate-100 px-6 py-4">
           <h2 className="text-base font-bold text-slate-900">Live queue</h2>
           <div className="flex items-center gap-2">
+            {sseAllDoctors && queueStream.isConnected && (
+              <span
+                className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-700"
+                title="Live updates connected"
+              >
+                <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.8)]" />
+                Live
+              </span>
+            )}
             {bgRefreshing && (
               <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                 Updating…

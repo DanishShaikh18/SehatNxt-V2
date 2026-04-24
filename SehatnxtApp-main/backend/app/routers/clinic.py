@@ -1,13 +1,20 @@
 """Clinic router — create, search, join, members."""
 
+import asyncio
+import json
+import logging
 from datetime import date
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
+from jose import JWTError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import get_db
-from app.core.dependencies import get_current_user, require_role
+from app.core.config import get_settings
+from app.core.database import async_session_factory, get_db
+from app.core.dependencies import get_current_user, get_user_from_access_token_string, require_role
+from app.core.security import decode_token
 from app.core.responses import success_response
 from app.models.user import User
 from app.schemas.clinic import (
@@ -22,6 +29,17 @@ from app.services.auth_service import build_me_response, enrich_me_response_with
 from app.services import appointment_service, clinic_service, queue_service, scheduled_break_service
 
 router = APIRouter(prefix="/api/v1/clinics", tags=["Clinics"])
+logger = logging.getLogger(__name__)
+
+
+def _sse_access_token_ok(raw: str | None) -> bool:
+    if not raw or not str(raw).strip():
+        return False
+    try:
+        payload = decode_token(str(raw).strip())
+    except JWTError:
+        return False
+    return payload.get("type") == "access" and bool(payload.get("sub"))
 
 
 @router.post("/", status_code=status.HTTP_201_CREATED)
@@ -121,6 +139,74 @@ async def clinic_queue_snapshot(
             "stats": stats_out,
             "live": bundle["live"],
             "completed": bundle["completed"],
+        },
+    )
+
+
+@router.get("/{clinic_id}/queue/stream")
+async def clinic_queue_stream(
+    request: Request,
+    clinic_id: UUID,
+    queue_date: date | None = Query(None, description="Queue day (YYYY-MM-DD); defaults to today (IST)"),
+    follow_up_only: bool = Query(False, description="Only completed visits flagged for follow-up"),
+    access_token: str = Query(
+        ...,
+        description="JWT access token (browser EventSource cannot send Authorization header)",
+    ),
+):
+    """Server-Sent Events: same payload as ``/queue/snapshot`` on each tick (see ``SSE_POLL_INTERVAL``)."""
+    if not _sse_access_token_ok(access_token):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid access token")
+
+    settings = get_settings()
+    interval_sec = max(0.4, settings.SSE_POLL_INTERVAL / 1000.0)
+    qd = queue_date or now_ist().date()
+
+    async def event_generator():
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    async with async_session_factory() as db:
+                        try:
+                            actor = await get_user_from_access_token_string(db, access_token)
+                            if actor is None:
+                                yield f"event: stream_error\ndata: {json.dumps({'message': 'Unauthorized'})}\n\n"
+                                return
+                            bundle = await queue_service.get_clinic_queue_page_bundle(
+                                db, actor, clinic_id, qd, follow_up_only
+                            )
+                            appointments_today = (
+                                await appointment_service.count_non_cancelled_for_clinic_on_date(
+                                    db, clinic_id, qd
+                                )
+                            )
+                            stats_out = {**bundle["stats"], "appointments_today": appointments_today}
+                            payload = {
+                                "stats": stats_out,
+                                "live": bundle["live"],
+                                "completed": bundle["completed"],
+                            }
+                            yield f"data: {json.dumps(payload, default=str)}\n\n"
+                            await db.commit()
+                        except Exception:
+                            await db.rollback()
+                            logger.exception("queue/stream tick failed")
+                            yield f"event: stream_error\ndata: {json.dumps({'message': 'stream_tick_failed'})}\n\n"
+                except asyncio.CancelledError:
+                    raise
+                await asyncio.sleep(interval_sec)
+        except asyncio.CancelledError:
+            raise
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
         },
     )
 
