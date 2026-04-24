@@ -68,8 +68,14 @@ export default function StaffManagement() {
   }, [navigate])
 
   useEffect(() => {
-    const id = setInterval(() => setVersion((v) => v + 1), 10_000)
-    return () => clearInterval(id)
+    const bump = () => setVersion((v) => v + 1)
+    const onFocus = () => bump()
+    window.addEventListener('focus', onFocus)
+    const id = setInterval(bump, 60_000)
+    return () => {
+      clearInterval(id)
+      window.removeEventListener('focus', onFocus)
+    }
   }, [])
 
   const refresh = () => setVersion((v) => v + 1)

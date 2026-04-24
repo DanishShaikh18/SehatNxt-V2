@@ -15,7 +15,7 @@ export default function StaffPendingApproval() {
   const poll = useCallback(async () => {
     if (!getAccessToken()) return;
     try {
-      const p = await fetchUserProfile();
+      const p = await fetchUserProfile({ force: true });
       applyProfileToSession(p);
       const cid = p.clinic_id != null ? Number(p.clinic_id) : null;
       if (Number.isFinite(cid)) {

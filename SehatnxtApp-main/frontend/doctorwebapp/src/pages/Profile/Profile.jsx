@@ -125,9 +125,16 @@ export default function Profile() {
         };
     try {
       await patchMyProfile(patch);
+      let serverProfile = null;
+      try {
+        serverProfile = await fetchUserProfile({ force: true });
+        setFromApi(serverProfile);
+      } catch {
+        /* still show local form state */
+      }
       writePageNavCache(pageNavKeys.profile(), {
         profile,
-        hasDoctorProfile: !!fromApi?.raw?.doctor_profile,
+        hasDoctorProfile: !!serverProfile?.raw?.doctor_profile,
       });
       toast.success('Profile synced with server');
       setSavedToast(true);

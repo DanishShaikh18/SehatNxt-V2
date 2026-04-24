@@ -158,7 +158,7 @@ export default function CreateClinic() {
         pincode: form.pincode.trim(),
         ...(Number.isFinite(la) && Number.isFinite(ln) ? { latitude: la, longitude: ln } : {}),
       });
-      let profile = await fetchUserProfile();
+      let profile = await fetchUserProfile({ force: true });
       const clinicId = profile.clinic_id ?? created?.id;
       if (clinicId != null) {
         profile = {

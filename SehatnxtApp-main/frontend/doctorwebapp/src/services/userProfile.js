@@ -2,6 +2,12 @@ import api from './api';
 import { setTokens } from './api';
 import { fetchMyClinic } from './clinicApi';
 import { LS } from '@/lib/approvalPipeline';
+import { getCache, clearCache } from '@/utils/cache';
+
+/** Same key as `GlobalDataProvider` bootstrap (`{ profile, clinicId }`, TTL). */
+const GLOBAL_ME_CACHE_KEY = 'global:staff:me';
+
+let profileGetInflight = null;
 
 /**
  * Contract: GET profile returns status, role, clinic_id, is_clinic_approved, etc.
@@ -158,11 +164,33 @@ export function resolveClinicId(profile) {
   return readPersistedClinicIdFromStorage();
 }
 
-export async function fetchUserProfile() {
-  const { data } = await api.get(PROFILE_PATH, {
-    params: { _ts: Date.now() },
-  });
-  return normalizeUserProfile(data);
+/**
+ * GET current user profile. Uses the same in-memory TTL cache as global bootstrap when available.
+ * @param {{ force?: boolean }} [options] Pass `{ force: true }` after mutations or on approval polling.
+ */
+export async function fetchUserProfile(options = {}) {
+  const force = options.force === true;
+  if (!force) {
+    const hit = getCache(GLOBAL_ME_CACHE_KEY);
+    if (hit?.profile) return hit.profile;
+    if (profileGetInflight) return profileGetInflight;
+  }
+
+  const run = (async () => {
+    const { data } = await api.get(PROFILE_PATH, {
+      params: force ? { _ts: Date.now() } : undefined,
+    });
+    return normalizeUserProfile(data);
+  })();
+
+  if (!force) {
+    profileGetInflight = run;
+    run.finally(() => {
+      profileGetInflight = null;
+    });
+  }
+
+  return run;
 }
 
 /**
@@ -244,5 +272,6 @@ export async function patchMyProfile(body) {
   };
   Object.keys(payload).forEach((k) => payload[k] === undefined && delete payload[k]);
   const { data } = await api.patch(path, payload);
+  clearCache(GLOBAL_ME_CACHE_KEY);
   return unwrapEnvelope(data) ?? data;
 }

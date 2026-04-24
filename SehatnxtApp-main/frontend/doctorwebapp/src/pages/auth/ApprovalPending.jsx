@@ -46,7 +46,7 @@ export default function ApprovalPending() {
   const syncFromApiAndRoute = useCallback(async () => {
     if (!getAccessToken()) return;
     try {
-      const p = await fetchUserProfile();
+      const p = await fetchUserProfile({ force: true });
       setMe(p);
       setPollError(null);
       applyProfileToSession(p);

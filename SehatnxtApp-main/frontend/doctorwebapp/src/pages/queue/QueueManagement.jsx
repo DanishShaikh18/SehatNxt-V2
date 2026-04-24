@@ -128,6 +128,8 @@ export default function QueueManagement() {
   const pendingActionsRef = useRef(new Set());
   const pendingUnlockTimersRef = useRef(new Map());
   const processingIdsRef = useRef(new Set());
+  const completedFallbackDoneRef = useRef(false);
+  const slotCacheRef = useRef({});
   const [filterDoctorId, setFilterDoctorId] = useState('all');
   const [bookableDoctors, setBookableDoctors] = useState([]);
   const [queueStats, setQueueStats] = useState(null);
@@ -137,7 +139,7 @@ export default function QueueManagement() {
   const [slotBoard, setSlotBoard] = useState([]);
   const [slotBoardLoading, setSlotBoardLoading] = useState(false);
   const [bgRefreshing, setBgRefreshing] = useState(false);
-  const [loadingTokenId, setLoadingTokenId] = useState(null);
+  const [loadingTokenIds, setLoadingTokenIds] = useState(() => new Set());
   const [queueDate, setQueueDate] = useState(() => todayIsoLocal());
   const [completedRows, setCompletedRows] = useState([]);
   const [showFollowUpOnly, setShowFollowUpOnly] = useState(false);
@@ -237,6 +239,20 @@ export default function QueueManagement() {
     },
     [clearPendingUnlock],
   );
+
+  const addLoadingId = useCallback((id) => {
+    setLoadingTokenIds((p) => new Set([...p, String(id)]));
+  }, []);
+
+  const removeLoadingId = useCallback((id) => {
+    setLoadingTokenIds((p) => {
+      const n = new Set(p);
+      n.delete(String(id));
+      return n;
+    });
+  }, []);
+
+  const isLoading = useCallback((id) => loadingTokenIds.has(String(id)), [loadingTokenIds]);
 
   const refreshQueueData = useCallback(
     async (mode = 'foreground', opts = {}) => {
@@ -440,11 +456,12 @@ export default function QueueManagement() {
 
   useEffect(() => {
     pendingActionsRef.current.clear();
+    completedFallbackDoneRef.current = false;
     for (const t of pendingUnlockTimersRef.current.values()) {
       clearTimeout(t);
     }
     pendingUnlockTimersRef.current.clear();
-  }, [clinicId, queueDate, filterDoctorId]);
+  }, [clinicId, queueDate, filterDoctorId, showFollowUpOnly]);
 
   useEffect(() => {
     if (!getAccessToken()) {
@@ -512,7 +529,8 @@ export default function QueueManagement() {
         completedCount > 0 &&
         doctorOptions.some((d) => isUuid(d.id));
 
-      if (needDoctorQueueFallback) {
+      if (needDoctorQueueFallback && !completedFallbackDoneRef.current) {
+        completedFallbackDoneRef.current = true;
         const doctorIds = doctorOptions.map((d) => d.id).filter((id) => isUuid(id));
         try {
           let merged = await fetchCompletedQueueByDoctorQueues(queueDate, doctorIds);
@@ -579,8 +597,18 @@ export default function QueueManagement() {
     const loadSlots = async () => {
       if (!isUuid(filterDoctorId)) {
         setSlotBoard([]);
+        setSlotBoardLoading(false);
         return;
       }
+
+      const cacheKey = `${filterDoctorId}_${queueDate}`;
+      const cached = slotCacheRef.current[cacheKey];
+      if (cached) {
+        setSlotBoard(cached);
+        setSlotBoardLoading(false);
+        return;
+      }
+
       setSlotBoardLoading(true);
       try {
         const res = await fetchAvailableSlots(filterDoctorId, queueDate, { clinicId });
@@ -589,6 +617,7 @@ export default function QueueManagement() {
         const all = ['Morning', 'Afternoon', 'Evening', 'Night']
           .flatMap((p) => (Array.isArray(grouped[p]) ? grouped[p] : []))
           .sort((a, b) => String(a?.start_time || '').localeCompare(String(b?.start_time || '')));
+        slotCacheRef.current[cacheKey] = all;
         setSlotBoard(all);
       } catch {
         if (!cancelled) setSlotBoard([]);
@@ -601,6 +630,28 @@ export default function QueueManagement() {
       cancelled = true;
     };
   }, [filterDoctorId, queueDate, clinicId]);
+
+  useEffect(() => {
+    if (!isUuid(filterDoctorId) || !clinicId || !queueDate) return;
+    const parts = queueDate.split('-').map(Number);
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return;
+    const [y0, m0, d0] = parts;
+    for (let i = 1; i <= 3; i += 1) {
+      const d = new Date(y0, m0 - 1, d0 + i);
+      const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      const key = `${filterDoctorId}_${iso}`;
+      if (slotCacheRef.current[key]) continue;
+      void fetchAvailableSlots(filterDoctorId, iso, { clinicId })
+        .then((res) => {
+          const grouped = res?.grouped || {};
+          const all = ['Morning', 'Afternoon', 'Evening', 'Night']
+            .flatMap((p) => (Array.isArray(grouped[p]) ? grouped[p] : []))
+            .sort((a, b) => String(a?.start_time || '').localeCompare(String(b?.start_time || '')));
+          slotCacheRef.current[key] = all;
+        })
+        .catch(() => {});
+    }
+  }, [filterDoctorId, clinicId, queueDate]);
 
   if (isDoctor && !isOwner) {
     return <DoctorDashboard />;
@@ -652,7 +703,7 @@ export default function QueueManagement() {
         setLiveRows((rows) =>
           rows.map((r) => (sameTokenId(r.id, tokenId) ? { ...r, status: 'arrived' } : r)),
         );
-        setLoadingTokenId(tid);
+        addLoadingId(tid);
         try {
           await patchTokenStatus(tokenId, status);
           schedulePendingUnlock(tid);
@@ -671,7 +722,7 @@ export default function QueueManagement() {
             ),
           );
         } finally {
-          setLoadingTokenId(null);
+          removeLoadingId(tid);
         }
         return;
       }
@@ -724,7 +775,7 @@ export default function QueueManagement() {
             ),
           );
         }
-        setLoadingTokenId(tid);
+        addLoadingId(tid);
         try {
           await patchTokenStatus(
             tokenId,
@@ -744,14 +795,14 @@ export default function QueueManagement() {
           if (rethrowError) throw err;
           toast.error(getApiErrorDetail(err, 'Could not update token'));
         } finally {
-          setLoadingTokenId(null);
+          removeLoadingId(tid);
         }
         return;
       }
 
       pendingActionsRef.current.add(tid);
       const prevLiveRowsGeneric = structuredClone(liveRows);
-      setLoadingTokenId(tid);
+      addLoadingId(tid);
       setLiveRows((rows) =>
         rows.map((r) => (sameTokenId(r.id, tokenId) ? { ...r, status } : r)),
       );
@@ -774,7 +825,7 @@ export default function QueueManagement() {
           ),
         );
       } finally {
-        setLoadingTokenId(null);
+        removeLoadingId(tid);
       }
     } finally {
       processingIdsRef.current.delete(tid);
@@ -805,7 +856,7 @@ export default function QueueManagement() {
     processingIdsRef.current.add(tid);
     pendingActionsRef.current.add(tid);
     const prevLiveRows = structuredClone(liveRows);
-    setLoadingTokenId(tid);
+    addLoadingId(tid);
     try {
       const res = await reorderQueueToken(tokenId);
       setLiveRows((rows) =>
@@ -823,7 +874,7 @@ export default function QueueManagement() {
       toast.error(getApiErrorDetail(err, 'Could not shift token'));
     } finally {
       processingIdsRef.current.delete(tid);
-      setLoadingTokenId(null);
+      removeLoadingId(tid);
     }
   };
 
@@ -840,7 +891,7 @@ export default function QueueManagement() {
     const st = String(target?.status || '').toLowerCase();
     const wasActive = st === 'waiting' || st === 'arrived' || st === 'in_consultation';
 
-    setLoadingTokenId(tid);
+    addLoadingId(tid);
     setLiveRows((rows) => rows.filter((r) => !sameTokenId(r.id, tokenId)));
     setQueueStats((s) => {
       if (!s) return s;
@@ -863,7 +914,7 @@ export default function QueueManagement() {
       toast.error(getApiErrorDetail(err, 'Could not cancel token'));
     } finally {
       processingIdsRef.current.delete(tid);
-      setLoadingTokenId(null);
+      removeLoadingId(tid);
     }
   };
 
@@ -1078,7 +1129,7 @@ export default function QueueManagement() {
                       {row.status === 'waiting' && (
                         <button
                           type="button"
-                          disabled={loadingTokenId === String(row.id)}
+                          disabled={isLoading(row.id)}
                           onClick={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
@@ -1086,7 +1137,7 @@ export default function QueueManagement() {
                           }}
                           className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                         >
-                          {loadingTokenId === String(row.id) ? (
+                          {isLoading(row.id) ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
                           ) : null}
                           Arrived
@@ -1095,7 +1146,7 @@ export default function QueueManagement() {
                       {canCancel(row.status) && (
                         <button
                           type="button"
-                          disabled={loadingTokenId === String(row.id)}
+                          disabled={isLoading(row.id)}
                           onClick={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
@@ -1103,7 +1154,7 @@ export default function QueueManagement() {
                           }}
                           className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
                         >
-                          {loadingTokenId === String(row.id) ? (
+                          {isLoading(row.id) ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
                           ) : null}
                           Cancel
@@ -1112,7 +1163,7 @@ export default function QueueManagement() {
                       {canShift(row.status) && (
                         <button
                           type="button"
-                          disabled={loadingTokenId === String(row.id)}
+                          disabled={isLoading(row.id)}
                           onClick={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
@@ -1120,7 +1171,7 @@ export default function QueueManagement() {
                           }}
                           className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                         >
-                          {loadingTokenId === String(row.id) ? (
+                          {isLoading(row.id) ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
                           ) : null}
                           Shift token
@@ -1129,7 +1180,7 @@ export default function QueueManagement() {
                       {canStart(row.status) && (
                         <button
                           type="button"
-                          disabled={loadingTokenId === String(row.id)}
+                          disabled={isLoading(row.id)}
                           onClick={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
@@ -1137,7 +1188,7 @@ export default function QueueManagement() {
                           }}
                           className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#2563eb] px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
                         >
-                          {loadingTokenId === String(row.id) ? (
+                          {isLoading(row.id) ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
                           ) : null}
                           Start consultation
@@ -1147,8 +1198,8 @@ export default function QueueManagement() {
                         <div className="min-w-[200px] max-w-[260px] shrink-0">
                           <EndConsultationSplit
                             compact
-                            disabled={loadingTokenId === String(row.id)}
-                            busy={loadingTokenId === String(row.id)}
+                            disabled={isLoading(row.id)}
+                            busy={isLoading(row.id)}
                             onEndNormal={() =>
                               runStatus(row.id, 'completed', { is_follow_up: false }, { rethrowError: true })
                             }
