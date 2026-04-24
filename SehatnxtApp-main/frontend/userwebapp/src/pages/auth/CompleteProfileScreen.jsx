@@ -2,14 +2,9 @@ import React, { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { User, Phone, ArrowRight, Smartphone, Loader2 } from 'lucide-react';
-<<<<<<< HEAD
+
 import SehatLogo from '../../assets/public/Sehatnxtlogo.png';
 import { SEHAT_NXT_APK_URL } from '../../constants/appDownload';
-=======
-
-import SehatLogo from "../../assets/public/Sehatnxtlogo.png";
-
->>>>>>> a73141b3eea1cdd82d8b9bdc4faf5c06c3aa3956
 
 const CompleteProfileScreen = () => {
   const navigate = useNavigate();
