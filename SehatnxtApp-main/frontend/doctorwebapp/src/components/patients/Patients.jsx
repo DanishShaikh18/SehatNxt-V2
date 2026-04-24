@@ -2,11 +2,15 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ClipboardList, Loader2, Search, UserRound } from 'lucide-react';
 import { toast } from 'sonner';
 import { getAccessToken } from '@/services/api';
-import { fetchUserProfile } from '@/services/userProfile';
+import { useClinicData } from '@/context/GlobalDataContext';
 import { applyProfileToSession, LS } from '@/lib/approvalPipeline';
 import { getApiErrorDetail } from '@/lib/apiError';
 import { readPageNavCache, writePageNavCache, pageNavKeys } from '@/lib/pageNavCache';
 import { fetchClinicConsultationsHistory, fetchConsultationMeHistory } from '@/services/clinicApi';
+import { getCache, setCache } from '@/utils/cache';
+
+const LIST_TTL_MS = 120_000;
+const PATIENT_ROW_TTL_MS = 300_000;
 
 function readPatientsNavBootRows() {
   if (!getAccessToken()) return null;
@@ -20,43 +24,49 @@ function readPatientsNavBootRows() {
   }
 }
 
+function mergeCachedNotes(rows) {
+  return rows.map((r) => {
+    const hit = getCache(`patient_${r.id}`);
+    if (hit?.doctorNote != null) return { ...r, doctor_note: hit.doctorNote };
+    return r;
+  });
+}
+
 export default function Patients() {
   const bootRows = useMemo(() => readPatientsNavBootRows(), []);
-  const [rows, setRows] = useState(() => bootRows ?? []);
+  const { currentUser: profile, loading: profileLoading } = useClinicData();
+  const [rows, setRows] = useState(() => mergeCachedNotes(bootRows ?? []));
   const [loading, setLoading] = useState(() => bootRows == null);
-  const [profile, setProfile] = useState(null);
   const [localSearch, setLocalSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [loadError, setLoadError] = useState(false);
 
-  const poll = useCallback(async () => {
-    if (!getAccessToken()) return;
-    try {
-      const p = await fetchUserProfile();
-      applyProfileToSession(p);
-      setProfile(p);
-    } catch {
-      /* global handler */
-    }
-  }, []);
-
   useEffect(() => {
-    void poll();
-    const interval = setInterval(() => void poll(), 30_000);
-    return () => clearInterval(interval);
-  }, [poll]);
+    const t = window.setTimeout(() => setDebouncedSearch(localSearch.trim()), 300);
+    return () => window.clearTimeout(t);
+  }, [localSearch]);
 
   const loadHistory = useCallback(
     async (mode = 'foreground') => {
       if (!getAccessToken() || !profile) return;
       const role = (profile.role || '').toLowerCase();
       const cid = profile.clinic_id;
-      const key = pageNavKeys.patients(profile.role, cid);
+      const navKey = pageNavKeys.patients(profile.role, cid);
+      const listCacheKey = `patients_list:${role}:${cid ?? 'none'}`;
       const background = mode === 'background';
       if (!background) {
-        const snap = readPageNavCache(key);
-        if (snap && Array.isArray(snap.rows)) {
-          setRows(snap.rows);
+        const mem = getCache(listCacheKey);
+        if (Array.isArray(mem)) {
+          setRows(mergeCachedNotes(mem));
           setLoading(false);
+          void loadHistory('background');
+          return;
+        }
+        const snap = readPageNavCache(navKey);
+        if (snap && Array.isArray(snap.rows)) {
+          setRows(mergeCachedNotes(snap.rows));
+          setLoading(false);
+          setCache(listCacheKey, snap.rows, LIST_TTL_MS);
           void loadHistory('background');
           return;
         }
@@ -75,8 +85,10 @@ export default function Patients() {
           data = [];
         }
         const next = Array.isArray(data) ? data : [];
-        setRows(next);
-        writePageNavCache(key, { rows: next });
+        const merged = mergeCachedNotes(next);
+        setRows(merged);
+        setCache(listCacheKey, next, LIST_TTL_MS);
+        writePageNavCache(navKey, { rows: next });
       } catch (err) {
         if (!background) {
           setRows([]);
@@ -96,18 +108,38 @@ export default function Patients() {
       setRows([]);
       return;
     }
-    if (!profile) return;
+    if (!profile && profileLoading) return;
+    if (!profile) {
+      setLoading(false);
+      return;
+    }
+    applyProfileToSession(profile);
     void loadHistory();
-  }, [profile, loadHistory]);
+  }, [profile, profileLoading, loadHistory]);
+
+  const saveNote = (row, text) => {
+    const trimmed = text.trim();
+    setRows((rs) => rs.map((r) => (r.id === row.id ? { ...r, doctor_note: trimmed } : r)));
+    setCache(`patient_${row.id}`, { doctorNote: trimmed }, PATIENT_ROW_TTL_MS);
+    toast.success('Saved');
+    const role = (profile?.role || '').toLowerCase();
+    const cid = profile?.clinic_id;
+    const listCacheKey = `patients_list:${role}:${cid ?? 'none'}`;
+    const cached = getCache(listCacheKey);
+    if (Array.isArray(cached)) {
+      const nextList = cached.map((r) => (r.id === row.id ? { ...r, doctor_note: trimmed } : r));
+      setCache(listCacheKey, nextList, LIST_TTL_MS);
+    }
+  };
 
   const filtered = useMemo(() => {
-    const q = localSearch.trim().toLowerCase();
+    const q = debouncedSearch.toLowerCase();
     if (!q) return rows;
     return rows.filter((r) => {
       const name = (r.patient_name || r.patient?.full_name || '').toLowerCase();
       return name.includes(q);
     });
-  }, [rows, localSearch]);
+  }, [rows, debouncedSearch]);
 
   const emptyMessage = useMemo(() => {
     if (loadError) return 'Could not load visit history.';
@@ -165,12 +197,13 @@ export default function Patients() {
           <div className="px-5 py-14 text-center text-sm font-medium text-slate-500">{emptyMessage}</div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[520px] border-collapse text-left">
+            <table className="w-full min-w-[640px] border-collapse text-left">
               <thead>
                 <tr className="border-b border-slate-100 bg-slate-50/80">
                   <th className="px-5 py-3 text-xs font-semibold uppercase tracking-wider text-slate-500">Token</th>
                   <th className="px-5 py-3 text-xs font-semibold uppercase tracking-wider text-slate-500">Patient</th>
                   <th className="px-5 py-3 text-xs font-semibold uppercase tracking-wider text-slate-500">Visit</th>
+                  <th className="px-5 py-3 text-xs font-semibold uppercase tracking-wider text-slate-500">Note</th>
                 </tr>
               </thead>
               <tbody>
@@ -199,6 +232,21 @@ export default function Patients() {
                         </div>
                       </td>
                       <td className="px-5 py-4 text-sm font-semibold leading-snug text-slate-600">{visitLabel}</td>
+                      <td className="max-w-[280px] px-5 py-4">
+                        <div className="flex flex-col gap-2">
+                          <textarea
+                            defaultValue={row.doctor_note || ''}
+                            key={row.id}
+                            rows={2}
+                            className="w-full resize-none rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs text-slate-800 outline-none focus:border-blue-300 focus:ring-1 focus:ring-blue-100"
+                            placeholder="Private note…"
+                            onBlur={(e) => {
+                              const next = e.target.value;
+                              if (next.trim() !== String(row.doctor_note || '').trim()) saveNote(row, next);
+                            }}
+                          />
+                        </div>
+                      </td>
                     </tr>
                   );
                 })}

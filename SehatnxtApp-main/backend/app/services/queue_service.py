@@ -296,6 +296,42 @@ async def add_walkin_token(
     return token_data
 
 
+def _dt_iso_utc(dt: datetime | None) -> str:
+    if dt is None:
+        return datetime.now(timezone.utc).isoformat()
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat()
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def minimal_token_action_response(token: QueueToken, new_status: TokenStatus) -> dict[str, Any]:
+    """Small HTTP payload for PATCH status (full token still broadcast over Redis/WS)."""
+    tid = str(token.id)
+    if new_status == TokenStatus.arrived:
+        return {
+            "id": tid,
+            "status": "arrived",
+            "updated_at": _dt_iso_utc(token.check_in_time or token.updated_at),
+        }
+    if new_status == TokenStatus.in_consultation:
+        return {
+            "id": tid,
+            "status": "in_consultation",
+            "started_at": _dt_iso_utc(token.consultation_start_time or token.updated_at),
+        }
+    if new_status == TokenStatus.completed:
+        return {
+            "id": tid,
+            "status": "completed",
+            "completed_at": _dt_iso_utc(token.consultation_end_time or token.updated_at),
+        }
+    return {
+        "id": tid,
+        "status": new_status.value,
+        "updated_at": _dt_iso_utc(token.updated_at),
+    }
+
+
 # ──────────────────── Status transitions ────────────────────
 
 
@@ -369,7 +405,7 @@ async def update_token_status(
         _sync_queue_to_redis(db, redis, token.doctor_id, token.date),
     )
 
-    return token_data
+    return minimal_token_action_response(token, new_status)
 
 
 async def cancel_token(
@@ -401,7 +437,7 @@ async def cancel_token(
         _broadcast_update(redis, token.doctor_id, token.date, "token_cancelled", token_data),
         _sync_queue_to_redis(db, redis, token.doctor_id, token.date),
     )
-    return token_data
+    return {"id": str(token.id), "status": "cancelled"}
 
 
 async def shift_token_to_next_available_slot(
@@ -548,26 +584,57 @@ def _format_slot_clock_12h(t: time) -> str:
     return f"{h12}:{m:02d} {ampm}"
 
 
-def _live_queue_token_dict(token: QueueToken, avg_time: int, now: datetime) -> dict[str, Any]:
-    """Queue row for API/Redis/WS: base token fields plus clinic, doctor, slot time, and delay hint."""
+def _live_queue_token_dict(
+    token: QueueToken,
+    avg_time: int,
+    now: datetime,
+    *,
+    doctor_name: str | None = None,
+    clinic_name: str | None = None,
+    slot_start: time | None = None,
+    slot_end: time | None = None,
+) -> dict[str, Any]:
+    """Queue row for API/Redis/WS: base token fields plus clinic, doctor, slot time, and delay hint.
+
+    When ``doctor_name`` / ``clinic_name`` / ``slot_*`` are passed (from a JOIN), ORM relationships
+    are not required on ``token``.
+    """
     d = _token_to_dict(token, avg_time)
-    if getattr(token, "doctor", None) is not None:
-        d["doctor_name"] = token.doctor.full_name
-    if getattr(token, "clinic", None) is not None:
-        d["clinic_name"] = token.clinic.name
+    dn = doctor_name
+    if dn is None and getattr(token, "doctor", None) is not None:
+        dn = token.doctor.full_name
+    if dn is not None:
+        d["doctor_name"] = dn
+
+    cn = clinic_name
+    if cn is None and getattr(token, "clinic", None) is not None:
+        cn = token.clinic.name
+    if cn is not None:
+        d["clinic_name"] = cn
+
+    st = slot_start
+    if st is None and token.slot is not None:
+        st = token.slot.start_time
+    en = slot_end
+    if en is None and token.slot is not None:
+        en = token.slot.end_time
+    if st is not None:
+        d["slot_start_time"] = st.strftime("%H:%M")
+    if en is not None:
+        d["slot_end_time"] = en.strftime("%H:%M")
 
     d["appointment_time"] = None
     delay_minutes = 0
 
-    if token.slot is not None and token.slot.start_time is not None:
-        d["appointment_time"] = _format_slot_clock_12h(token.slot.start_time)
-        sched_start = datetime.combine(token.date, token.slot.start_time, tzinfo=IST)
+    if st is not None:
+        d["appointment_time"] = _format_slot_clock_12h(st)
+        sched_start = datetime.combine(token.date, st, tzinfo=IST)
         if token.status in (TokenStatus.waiting, TokenStatus.arrived) and now > sched_start:
             delay_minutes = int((now - sched_start).total_seconds() // 60)
 
     d["delay_minutes"] = max(0, delay_minutes)
     d["is_delayed"] = bool(
-        token.slot is not None
+        st is not None
         and token.status in (TokenStatus.waiting, TokenStatus.arrived)
         and d["delay_minutes"] > _OPD_DELAY_BADGE_MINUTES
     )
@@ -579,14 +646,12 @@ async def get_queue(
     doctor_id: UUID,
     queue_date: date,
 ) -> list[dict[str, Any]]:
-    """Get the full queue for a doctor on a specific date."""
-    result = await db.execute(
-        select(QueueToken)
-        .options(
-            selectinload(QueueToken.slot),
-            selectinload(QueueToken.doctor),
-            selectinload(QueueToken.clinic),
-        )
+    """Get the full queue for a doctor on a specific date (one JOIN round-trip + one avg map)."""
+    stmt = (
+        select(QueueToken, User.full_name, Clinic.name, Slot.start_time, Slot.end_time)
+        .join(User, User.id == QueueToken.doctor_id)
+        .outerjoin(Clinic, Clinic.id == QueueToken.clinic_id)
+        .outerjoin(Slot, Slot.id == QueueToken.slot_id)
         .where(
             and_(
                 QueueToken.doctor_id == doctor_id,
@@ -595,10 +660,25 @@ async def get_queue(
         )
         .order_by(QueueToken.token_number)
     )
-    tokens = result.scalars().all()
-    avg_time = await _get_avg_time(db, doctor_id)
+    result = await db.execute(stmt)
+    rows = result.all()
+    avg_map = await _avg_consultation_map_for_doctors(db, {doctor_id})
+    av = avg_map.get(doctor_id, 15)
     now = now_ist()
-    return [_live_queue_token_dict(t, avg_time, now) for t in tokens]
+    out: list[dict[str, Any]] = []
+    for token, doctor_name, clinic_name, st, en in rows:
+        out.append(
+            _live_queue_token_dict(
+                token,
+                av,
+                now,
+                doctor_name=doctor_name,
+                clinic_name=clinic_name,
+                slot_start=st,
+                slot_end=en,
+            )
+        )
+    return out
 
 
 async def get_my_queue_today_snapshot(db: AsyncSession, doctor: User) -> dict[str, Any]:
@@ -686,9 +766,7 @@ async def list_patient_upcoming_tokens(
         ures = await db.execute(select(User.id, User.full_name).where(User.id.in_(doctor_ids)))
         doctor_names = {row[0]: row[1] for row in ures.all()}
 
-    avg_times: dict[UUID, int] = {}
-    for did in doctor_ids:
-        avg_times[did] = await _get_avg_time(db, did)
+    avg_times = await _avg_consultation_map_for_doctors(db, doctor_ids)
 
     out: list[dict[str, Any]] = []
     for t in filtered:
@@ -726,12 +804,11 @@ async def get_my_token(
     result = await db.execute(query)
     tokens = result.scalars().all()
 
-    avg_times: dict[UUID, int] = {}
+    doctor_ids = {t.doctor_id for t in tokens}
+    avg_map = await _avg_consultation_map_for_doctors(db, doctor_ids)
     tokens_data: list[dict[str, Any]] = []
     for t in tokens:
-        if t.doctor_id not in avg_times:
-            avg_times[t.doctor_id] = await _get_avg_time(db, t.doctor_id)
-        tokens_data.append(_token_to_dict(t, avg_times[t.doctor_id]))
+        tokens_data.append(_token_to_dict(t, avg_map.get(t.doctor_id, 15)))
     return tokens_data
 
 

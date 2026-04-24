@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { toast } from 'sonner';
+import { clearAllCache } from '@/utils/cache';
 
 const DEFAULT_API_PORT = '8000';
 
@@ -13,6 +14,13 @@ const API_ROOT =
     : resolveDefaultApiBaseUrl();
 
 const API_BASE_URL = `${API_ROOT}/api/v1`;
+
+/** Base URL for paths passed to apiService (includes `/api/v1`). Also used for SSE EventSource URLs. */
+export const API_V1_BASE = API_BASE_URL;
+
+export function getAccessToken() {
+  return typeof localStorage !== 'undefined' ? localStorage.getItem('access_token') : null;
+}
 
 export const CLINICS_LIST_PATH = '/clinics';
 
@@ -368,6 +376,7 @@ class ApiService {
     } catch {
       /* still clear local session */
     }
+    clearAllCache();
     localStorage.removeItem('access_token');
     localStorage.removeItem('refresh_token');
     localStorage.removeItem('user_data');
@@ -399,6 +408,12 @@ class ApiService {
     return response.data;
   }
 
+  /** GET with full axios config (params, signal, etc.). Returns unwrapped `data` from API envelope. */
+  async getWithConfig(url, axiosConfig = {}) {
+    const response = await this.api.get(url, axiosConfig);
+    return response.data;
+  }
+
   async post(url, data) {
     const response = await this.api.post(url, data);
     return response.data;
@@ -409,8 +424,13 @@ class ApiService {
     return response.data;
   }
 
-  async delete(url) {
-    const response = await this.api.delete(url);
+  async patch(url, data, config) {
+    const response = await this.api.patch(url, data, config);
+    return response.data;
+  }
+
+  async delete(url, config) {
+    const response = await this.api.delete(url, config);
     return response.data;
   }
 

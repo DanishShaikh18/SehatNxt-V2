@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { toast } from 'sonner';
+import { clearAllCache } from '@/utils/cache';
 
 /** 
  * ──────────────────────────────────────────────────────────────────────────────
@@ -21,6 +22,7 @@ export function setTokens(access, refresh) {
 }
 
 export function clearTokens() {
+  clearAllCache();
   localStorage.removeItem(ACCESS);
   localStorage.removeItem(REFRESH);
 }

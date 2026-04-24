@@ -9,7 +9,11 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import InsufficientPermissionsError, InvalidScheduledBreakError
+from app.core.exceptions import (
+    InsufficientPermissionsError,
+    InvalidScheduledBreakError,
+    ScheduledBreakNotFoundError,
+)
 from app.models.clinic import Clinic
 from app.models.profile import Profile
 from app.models.scheduled_break import DoctorScheduledBreak
@@ -156,3 +160,29 @@ async def list_scheduled_breaks(
     result = await db.execute(q)
     rows = list(result.scalars().all())
     return [_break_to_dict(r) for r in rows]
+
+
+async def delete_scheduled_break(
+    db: AsyncSession,
+    actor: User,
+    clinic_id: UUID,
+    break_id: UUID,
+) -> None:
+    await _assert_may_access_clinic(db, actor, clinic_id)
+    res = await db.execute(
+        select(DoctorScheduledBreak).where(
+            DoctorScheduledBreak.id == break_id,
+            DoctorScheduledBreak.clinic_id == clinic_id,
+        )
+    )
+    row = res.scalar_one_or_none()
+    if row is None:
+        raise ScheduledBreakNotFoundError()
+
+    if actor.role == UserRole.doctor:
+        ores = await db.execute(select(Clinic.owner_doctor_id).where(Clinic.id == clinic_id))
+        owner_id = ores.scalar_one_or_none()
+        if owner_id != actor.id and row.doctor_id != actor.id:
+            raise InsufficientPermissionsError()
+
+    await db.delete(row)

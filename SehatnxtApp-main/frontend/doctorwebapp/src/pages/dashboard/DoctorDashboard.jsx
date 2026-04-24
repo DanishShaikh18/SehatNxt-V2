@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom';
 import { toast } from 'sonner';
 import { RefreshCw, UserPlus, Phone } from 'lucide-react';
 import { getAccessToken } from '@/services/api';
-import { fetchUserProfile } from '@/services/userProfile';
+import { useClinicData } from '@/context/GlobalDataContext';
 import {
   fetchMyQueueToday,
   fetchDoctorQueueForDate,
@@ -68,6 +68,7 @@ function pickNextInLineFromTokens(ts, excludeIds) {
 const WS_REFRESH_DEBOUNCE_MS = 200;
 
 export default function DoctorDashboard() {
+  const { currentUser, profileLoading: clinicProfileLoading } = useClinicData();
   const boot = useMemo(() => readDoctorDashboardNavCache(), []);
   const [doctorId, setDoctorId] = useState(() => boot?.doctorId ?? null);
   const [profileLoading, setProfileLoading] = useState(() => !boot?.doctorId);
@@ -139,27 +140,20 @@ export default function DoctorDashboard() {
       setProfileLoading(false);
       return;
     }
-    let cancelled = false;
-    (async () => {
-      if (!getAccessToken()) {
-        invalidateDoctorDashboardNavCache();
-        if (!cancelled) setProfileLoading(false);
-        return;
-      }
-      try {
-        const p = await fetchUserProfile();
-        if (cancelled) return;
-        const id = p?.id ?? null;
-        setDoctorId(id);
-        writeDoctorDashboardNavCache({ doctorId: id, snapshot: null, tokens: [] });
-      } finally {
-        if (!cancelled) setProfileLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [doctorId]);
+    if (!getAccessToken()) {
+      invalidateDoctorDashboardNavCache();
+      setProfileLoading(false);
+      return;
+    }
+    if (currentUser?.id) {
+      const id = currentUser.id ?? null;
+      setDoctorId(id);
+      writeDoctorDashboardNavCache({ doctorId: id, snapshot: null, tokens: [] });
+      setProfileLoading(false);
+      return;
+    }
+    setProfileLoading(clinicProfileLoading);
+  }, [doctorId, currentUser, clinicProfileLoading]);
 
   useEffect(() => {
     const onSession = () => {

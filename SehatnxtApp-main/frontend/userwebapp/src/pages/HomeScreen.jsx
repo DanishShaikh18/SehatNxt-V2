@@ -1,8 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, Navigate } from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
 import { bookableDoctorFromBrowse, clinicSummaryFromBrowse, fetchBrowseDoctors } from '../services/booking';
 import { useAuth } from '../context/AuthContext';
+import { useGlobalData } from '../context/GlobalDataContext';
+
+function deskRole(me) {
+    if (!me || typeof me !== 'object') return '';
+    return String(me.user_role ?? me.role ?? me.user?.role ?? '').toLowerCase();
+}
 
 // Components
 import Header from '../components/Header';
@@ -21,6 +27,11 @@ import labtestImg from '../assets/public/labtest.png';
 const HomeScreen = () => {
     const navigate = useNavigate();
     const { locationQuery, userLocation } = useAuth();
+    const { currentUser, loading: globalLoading } = useGlobalData();
+
+    if (!globalLoading && deskRole(currentUser) === 'receptionist') {
+        return <Navigate to="/desk" replace />;
+    }
 
     useEffect(() => {
         if (!import.meta.env.DEV) return;

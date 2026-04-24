@@ -12,8 +12,12 @@ import { getApiErrorDetail } from '@/lib/apiError';
 import { applyProfileToSession } from '@/lib/approvalPipeline';
 import { mergePageNavCache, readPageNavCache, pageNavKeys } from '@/lib/pageNavCache';
 import { cn } from '@/lib/utils';
+import { getCache, setCache } from '@/utils/cache';
 
 const SETTINGS_KEY = 'sehatnxt_ui_settings_v1';
+const SETTINGS_DATA_TTL_MS = 600_000;
+const profileSettingsKey = () => 'settings:doctor_profile';
+const clinicSettingsKey = (id) => `settings:clinic:${id}`;
 
 function loadSettings() {
   try {
@@ -74,11 +78,19 @@ export default function Settings() {
   const loadProfile = useCallback(async (mode = 'foreground') => {
     const background = mode === 'background';
     if (!background) {
+      const mem = getCache(profileSettingsKey());
+      if (mem) {
+        setProfile(mem);
+        applyProfileToSession(mem);
+        void loadProfile('background');
+        return;
+      }
       const snap = readPageNavCache(pageNavKeys.settings());
       if (snap?.profile) {
         setProfile(snap.profile);
         if (snap.clinicDetail != null) setClinicDetail(snap.clinicDetail);
         if (snap.hospital) setHospital(snap.hospital);
+        setCache(profileSettingsKey(), snap.profile, SETTINGS_DATA_TTL_MS);
         void loadProfile('background');
         return;
       }
@@ -87,6 +99,7 @@ export default function Settings() {
       const p = await fetchUserProfile();
       setProfile(p);
       applyProfileToSession(p);
+      setCache(profileSettingsKey(), p, SETTINGS_DATA_TTL_MS);
       mergePageNavCache(pageNavKeys.settings(), { profile: p });
     } catch {
       /* session */
@@ -124,9 +137,22 @@ export default function Settings() {
     }
     let cancelled = false;
     const snap = readPageNavCache(pageNavKeys.settings());
+    const ck = clinicSettingsKey(clinicId);
+    const memClinic = getCache(ck);
     const warm =
-      snap?.clinicDetail != null && String(snap.clinicDetail.id) === String(clinicId);
-    if (warm) {
+      (memClinic != null && String(memClinic.id) === String(clinicId)) ||
+      (snap?.clinicDetail != null && String(snap.clinicDetail.id) === String(clinicId));
+    if (memClinic && String(memClinic.id) === String(clinicId)) {
+      setClinicDetail(memClinic);
+      setHospital({
+        name: memClinic.name || '',
+        address: memClinic.address || '',
+        phone: memClinic.phone || '',
+        city: memClinic.city || '',
+        state: memClinic.state || '',
+        pincode: memClinic.pincode || '',
+      });
+    } else if (snap?.clinicDetail != null && String(snap.clinicDetail.id) === String(clinicId)) {
       setClinicDetail(snap.clinicDetail);
       if (snap.hospital) setHospital(snap.hospital);
     }
@@ -136,6 +162,7 @@ export default function Settings() {
         const c = await fetchClinicById(clinicId);
         if (cancelled) return;
         setClinicDetail(c);
+        setCache(ck, c, SETTINGS_DATA_TTL_MS);
         const hosp = {
           name: c.name || '',
           address: c.address || '',
@@ -165,6 +192,7 @@ export default function Settings() {
         const c = await fetchClinicById(clinicId);
         if (!cancelled) {
           setClinicDetail(c);
+          setCache(clinicSettingsKey(clinicId), c, SETTINGS_DATA_TTL_MS);
           mergePageNavCache(pageNavKeys.settings(), { clinicDetail: c });
         }
       } catch {
@@ -204,6 +232,9 @@ export default function Settings() {
 
   const saveHospital = async () => {
     if (!clinicId || !isClinicOwner) return;
+    const prevHospital = structuredClone(hospital);
+    const prevDetail = clinicDetail ? structuredClone(clinicDetail) : null;
+    toast.success('Saved!');
     setSavingClinic(true);
     try {
       await patchClinic(clinicId, {
@@ -214,9 +245,9 @@ export default function Settings() {
         state: hospital.state,
         pincode: hospital.pincode,
       });
-      toast.success('Hospital details saved');
       const c = await fetchClinicById(clinicId);
       setClinicDetail(c);
+      setCache(clinicSettingsKey(clinicId), c, SETTINGS_DATA_TTL_MS);
       const hosp = {
         name: c.name || '',
         address: c.address || '',
@@ -228,6 +259,8 @@ export default function Settings() {
       setHospital(hosp);
       mergePageNavCache(pageNavKeys.settings(), { clinicDetail: c, hospital: hosp });
     } catch (err) {
+      setHospital(prevHospital);
+      setClinicDetail(prevDetail);
       toast.error(getApiErrorDetail(err, 'Could not save hospital'));
     } finally {
       setSavingClinic(false);
@@ -384,7 +417,6 @@ export default function Settings() {
                       <span className="font-semibold">Current clinic:</span>{' '}
                       {clinicDetail?.name || `Clinic #${clinicId}`}
                     </p>
-                    <p className="text-xs text-slate-500">Clinic ID {clinicId}</p>
                   </div>
                 )}
                 <div className="flex flex-wrap gap-3">

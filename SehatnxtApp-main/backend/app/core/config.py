@@ -10,6 +10,10 @@ class Settings(BaseSettings):
     # Database (read from env DATABASE_URL; .env loaded from backend cwd)
     DATABASE_URL: str = "postgresql+asyncpg://sehatnxt:sehatnxt123@localhost:5432/sehatnxt"
 
+    # When True: use SQLAlchemy connection pool (good for direct Postgres).
+    # When False: NullPool + asyncpg statement cache off (required for many PgBouncer transaction-pooler setups).
+    DATABASE_POOL_ENABLED: bool = False
+
     # Redis
     REDIS_URL: str = "redis://localhost:6379"
 

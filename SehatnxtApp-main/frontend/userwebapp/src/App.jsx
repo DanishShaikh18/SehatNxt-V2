@@ -20,6 +20,14 @@ import TermsScreen from './pages/TermsScreen';
 import PrivacyScreen from './pages/PrivacyScreen';
 import HelpandSupport from './pages/HelpandSupport';
 
+import DeskLayout from './pages/dashboard/DeskLayout';
+import ReceptionistDashboard from './pages/dashboard/ReceptionistDashboard';
+import LiveQueueView from './pages/dashboard/LiveQueueView';
+import AssignPatientView from './pages/dashboard/AssignPatientView';
+import PatientSearchView from './pages/dashboard/PatientSearchView';
+import BreakManagementView from './pages/dashboard/BreakManagementView';
+import StaffDeskGate from './components/StaffDeskGate';
+
 import LoginScreen from './pages/auth/LoginScreen';
 import RegisterScreen from './pages/auth/RegisterScreen';
 import CompleteProfileScreen from './pages/auth/CompleteProfileScreen';
@@ -60,6 +68,23 @@ export default function App() {
               <Route path="/settings" element={<ProtectedRoute><SettingsScreen /></ProtectedRoute>} />
               <Route path="/coming-soon" element={<ProtectedRoute><ComingSoonScreen /></ProtectedRoute>} />
               <Route path="/help" element={<ProtectedRoute><HelpandSupport /></ProtectedRoute>} />
+
+              <Route
+                path="/desk"
+                element={
+                  <ProtectedRoute>
+                    <StaffDeskGate>
+                      <DeskLayout />
+                    </StaffDeskGate>
+                  </ProtectedRoute>
+                }
+              >
+                <Route index element={<ReceptionistDashboard />} />
+                <Route path="queue" element={<LiveQueueView />} />
+                <Route path="assign" element={<AssignPatientView />} />
+                <Route path="patients" element={<PatientSearchView />} />
+                <Route path="breaks" element={<BreakManagementView />} />
+              </Route>
             </Routes>
           </main>
         </div>

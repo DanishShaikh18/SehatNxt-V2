@@ -66,11 +66,14 @@ origins = [
     "https://www.sehatnxt.com",
     "http://localhost:3000",
     "http://localhost:5173",
-    "https://sehatnxt-app.vercel.app",  # Doctor Web App (Vercel)
-    "https://sehatnxt.com",             # Main Domain
+    "http://localhost:5174",
+    "http://localhost:5175",
+    "https://sehatnxt-app.vercel.app",
+    "https://sehatnxt-admin.vercel.app",
+    "https://sehatnxt-user.vercel.app",
+    "https://sehatnxt.com",
     "https://api.sehatnxt.com",
-    "https://app.sehatnxt.com", 
-    "https://www.sehatnxt.com",        # User / app domain (safe to add; does not remove other origins)
+    "https://app.sehatnxt.com",
 ]
 
 app.add_middleware(
@@ -79,6 +82,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    max_age=86400,
 )
 
 # ──────────────────── Exception Handlers ────────────────────

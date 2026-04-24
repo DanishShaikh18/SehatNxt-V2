@@ -9,22 +9,18 @@ import {
   ChevronDown,
   Calendar,
   Bell,
+  Loader2,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getAccessToken } from '@/services/api';
-import {
-  fetchProfileAndResolveClinic,
-  resolveClinicId,
-  readPersistedClinicIdFromStorage,
-} from '@/services/userProfile';
-import { applyProfileToSession } from '@/lib/approvalPipeline';
+import { resolveClinicId, readPersistedClinicIdFromStorage } from '@/services/userProfile';
+import { useClinicData } from '@/context/GlobalDataContext';
 import { getApiErrorDetail, isConnectionFailure } from '@/lib/apiError';
 import { isUuidString } from '@/lib/dateLocal';
 import { useUserRole } from '@/context/UserRoleContext';
 import DoctorDashboard from '@/pages/dashboard/DoctorDashboard';
 import { slotHasServerBreakFlag } from '@/lib/slotScheduledBreaks';
 import {
-  fetchClinicMembers,
   fetchClinicQueueLive,
   fetchClinicQueueCompleted,
   fetchClinicQueueSnapshot,
@@ -89,13 +85,10 @@ function rowIsFollowUp(row) {
 
 export default function QueueManagement() {
   const { isDoctor, isOwner, isReceptionist } = useUserRole();
+  const { currentUser: me, clinicId: ctxClinicId, members: clinicMembers } = useClinicData();
   const cache = useQueueManagementCache();
   const abortRef = useRef(null);
-  /** Row action busy clears at 900ms max or when API settles (whichever first). */
-  const rowActionBusyTimerRef = useRef(null);
   const [filterDoctorId, setFilterDoctorId] = useState('all');
-  const [me, setMe] = useState(null);
-  const [apiMembers, setApiMembers] = useState(null);
   const [bookableDoctors, setBookableDoctors] = useState([]);
   const [queueStats, setQueueStats] = useState(null);
   /** Full-screen skeleton only when we have no stats yet for the current view (first paint). */
@@ -104,37 +97,30 @@ export default function QueueManagement() {
   const [slotBoard, setSlotBoard] = useState([]);
   const [slotBoardLoading, setSlotBoardLoading] = useState(false);
   const [bgRefreshing, setBgRefreshing] = useState(false);
-  const [actionBusyId, setActionBusyId] = useState(null);
+  const [loadingTokenId, setLoadingTokenId] = useState(null);
   const [queueDate, setQueueDate] = useState(() => todayIsoLocal());
   const [completedRows, setCompletedRows] = useState([]);
   const [showFollowUpOnly, setShowFollowUpOnly] = useState(false);
 
   /** Stable string id so in-memory + session caches match before/after `/auth/me`. */
   const clinicId = useMemo(() => {
+    const fromCtx = ctxClinicId;
     const fromProfile = me != null ? resolveClinicId(me) : null;
     const fromSession = readPersistedClinicIdFromStorage();
-    const raw = fromProfile ?? fromSession;
+    const raw = fromCtx ?? fromProfile ?? fromSession;
     return raw != null && raw !== '' ? String(raw) : null;
-  }, [me]);
+  }, [me, ctxClinicId]);
 
   const doctorListNavKey = clinicId ? pageNavKeys.queueClinicDoctorLists(clinicId) : null;
 
   const canReadClinicRoster = isOwner || isReceptionist;
 
-  const loadApiMembers = useCallback(async () => {
-    if (!clinicId || !getAccessToken() || !canReadClinicRoster) return;
-    const cached = readPageNavCache(doctorListNavKey);
-    if (cached?.apiMembers?.doctors?.length) {
-      setApiMembers(cached.apiMembers);
-    }
-    try {
-      const data = await fetchClinicMembers(clinicId);
-      setApiMembers(data);
-      mergePageNavCache(doctorListNavKey, { apiMembers: data });
-    } catch {
-      toast.error('Could not load clinic members');
-    }
-  }, [clinicId, canReadClinicRoster, doctorListNavKey]);
+  const apiMembers = canReadClinicRoster ? clinicMembers : null;
+
+  useEffect(() => {
+    if (!doctorListNavKey || !apiMembers?.doctors?.length) return;
+    mergePageNavCache(doctorListNavKey, { apiMembers });
+  }, [doctorListNavKey, apiMembers]);
 
   const loadBookable = useCallback(async () => {
     if (!clinicId || !getAccessToken() || canReadClinicRoster) return;
@@ -197,8 +183,8 @@ export default function QueueManagement() {
       const key = queueManagementCacheKey(clinicId, queueDate, filterDoctorId);
       const background = mode === 'background';
 
-      /** SSE already pushes aggregate queue — background snapshot only duplicates work + abort noise. */
-      if (background && !force && filterDoctorId === 'all' && queueStreamConnectedRef.current) {
+      /** Aggregate + SSE: snapshot duplicates stream + creates canceled XHR noise. */
+      if (!force && filterDoctorId === 'all' && queueStreamConnectedRef.current) {
         return;
       }
 
@@ -391,24 +377,6 @@ export default function QueueManagement() {
   }, [filterDoctorId, refreshQueueData]);
 
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      if (!getAccessToken()) return;
-      try {
-        const { profile: p } = await fetchProfileAndResolveClinic();
-        if (cancelled) return;
-        setMe(p);
-        applyProfileToSession(p);
-      } catch {
-        /* session handled elsewhere */
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
     if (!getAccessToken()) {
       setQueueStats(null);
       setLiveRows([]);
@@ -522,12 +490,9 @@ export default function QueueManagement() {
   }, [refreshQueueData]);
 
   useEffect(() => {
-    if (canReadClinicRoster && clinicId) {
-      void loadApiMembers();
-    } else if (clinicId) {
-      void loadBookable();
-    }
-  }, [canReadClinicRoster, clinicId, loadApiMembers, loadBookable]);
+    if (!clinicId || canReadClinicRoster) return;
+    void loadBookable();
+  }, [canReadClinicRoster, clinicId, loadBookable]);
 
   useEffect(() => {
     return () => {
@@ -599,47 +564,22 @@ export default function QueueManagement() {
 
   const sameTokenId = (a, b) => String(a) === String(b);
 
-  const ROW_ACTION_BUSY_MAX_MS = 900;
-
-  const releaseRowActionBusy = (tid) => {
-    if (rowActionBusyTimerRef.current) {
-      clearTimeout(rowActionBusyTimerRef.current);
-      rowActionBusyTimerRef.current = null;
-    }
-    setActionBusyId((id) => (id != null && sameTokenId(id, tid) ? null : id));
-  };
-
-  useEffect(
-    () => () => {
-      if (rowActionBusyTimerRef.current) {
-        clearTimeout(rowActionBusyTimerRef.current);
-        rowActionBusyTimerRef.current = null;
-      }
-    },
-    [],
-  );
-
   const runStatus = async (tokenId, status, completionExtras = undefined, opts = {}) => {
     const { rethrowError = false } = opts;
+    const tid = String(tokenId);
+
     if (status === 'arrived') {
-      const prevLiveRows = liveRows.map((r) => ({ ...r }));
+      const prevLiveRows = structuredClone(liveRows);
       setLiveRows((rows) =>
         rows.map((r) => (sameTokenId(r.id, tokenId) ? { ...r, status: 'arrived' } : r)),
       );
-      setActionBusyId(tokenId);
-      rowActionBusyTimerRef.current = setTimeout(
-        () => releaseRowActionBusy(tokenId),
-        ROW_ACTION_BUSY_MAX_MS,
-      );
-
+      setLoadingTokenId(tid);
       try {
         await patchTokenStatus(tokenId, status);
-        releaseRowActionBusy(tokenId);
         window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
         maybeRefreshAfterMutation();
         toast.success('Token updated');
       } catch (err) {
-        releaseRowActionBusy(tokenId);
         setLiveRows(prevLiveRows);
         if (rethrowError) throw err;
         toast.error(
@@ -648,13 +588,42 @@ export default function QueueManagement() {
             'Failed to mark arrival. Please check backend connection.',
           ),
         );
+      } finally {
+        setLoadingTokenId(null);
       }
       return;
     }
 
     if (status === 'in_consultation' || status === 'completed') {
-      const prevLiveRows = liveRows.map((r) => ({ ...r }));
-      const prevStats = queueStats ? { ...queueStats } : null;
+      const prevLiveRows = structuredClone(liveRows);
+      const prevStats = queueStats ? structuredClone(queueStats) : null;
+      const prevCompletedRows = structuredClone(completedRows);
+      const liveRow = liveRows.find((r) => sameTokenId(r.id, tokenId));
+
+      const completionBody =
+        status === 'completed'
+          ? {
+              is_follow_up: false,
+              ...(completionExtras && typeof completionExtras === 'object' && !Array.isArray(completionExtras)
+                ? completionExtras
+                : {}),
+            }
+          : undefined;
+
+      if (status === 'completed' && liveRow) {
+        const mergedExtras =
+          completionExtras && typeof completionExtras === 'object' && !Array.isArray(completionExtras)
+            ? completionExtras
+            : {};
+        const completedRow = {
+          ...liveRow,
+          status: 'completed',
+          patient_display_name: liveRow.patient_display_name || liveRow.patient_name,
+          ...mergedExtras,
+        };
+        setCompletedRows((rows) => [completedRow, ...rows]);
+      }
+
       if (status === 'completed') {
         setLiveRows((rows) => rows.filter((r) => !sameTokenId(r.id, tokenId)));
         setQueueStats((s) => {
@@ -672,42 +641,30 @@ export default function QueueManagement() {
           ),
         );
       }
-      setActionBusyId(tokenId);
-      rowActionBusyTimerRef.current = setTimeout(
-        () => releaseRowActionBusy(tokenId),
-        ROW_ACTION_BUSY_MAX_MS,
-      );
-      const completionBody =
-        status === 'completed'
-          ? {
-              is_follow_up: false,
-              ...(completionExtras && typeof completionExtras === 'object' && !Array.isArray(completionExtras)
-                ? completionExtras
-                : {}),
-            }
-          : undefined;
+      setLoadingTokenId(tid);
       try {
         await patchTokenStatus(
           tokenId,
           status,
           status === 'completed' ? completionBody : undefined,
         );
-        releaseRowActionBusy(tokenId);
         window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
         maybeRefreshAfterMutation();
         toast.success('Token updated');
       } catch (err) {
-        releaseRowActionBusy(tokenId);
         setLiveRows(prevLiveRows);
         if (prevStats) setQueueStats(prevStats);
+        setCompletedRows(prevCompletedRows);
         if (rethrowError) throw err;
         toast.error(getApiErrorDetail(err, 'Could not update token'));
+      } finally {
+        setLoadingTokenId(null);
       }
       return;
     }
 
-    const prevLiveRowsGeneric = liveRows.map((r) => ({ ...r }));
-    setActionBusyId(tokenId);
+    const prevLiveRowsGeneric = structuredClone(liveRows);
+    setLoadingTokenId(tid);
     setLiveRows((rows) =>
       rows.map((r) => (sameTokenId(r.id, tokenId) ? { ...r, status } : r)),
     );
@@ -727,7 +684,7 @@ export default function QueueManagement() {
         ),
       );
     } finally {
-      setActionBusyId(null);
+      setLoadingTokenId(null);
     }
   };
 
@@ -750,8 +707,8 @@ export default function QueueManagement() {
   };
 
   const runShift = async (tokenId) => {
-    const prevLiveRows = liveRows.map((r) => ({ ...r }));
-    setActionBusyId(tokenId);
+    const prevLiveRows = structuredClone(liveRows);
+    setLoadingTokenId(String(tokenId));
     try {
       const res = await reorderQueueToken(tokenId);
       setLiveRows((rows) =>
@@ -765,20 +722,20 @@ export default function QueueManagement() {
       setLiveRows(prevLiveRows);
       toast.error(getApiErrorDetail(err, 'Could not shift token'));
     } finally {
-      setActionBusyId(null);
+      setLoadingTokenId(null);
     }
   };
 
   const runCancel = async (tokenId) => {
     const ok = window.confirm('Cancel this token?');
     if (!ok) return;
-    const prevLiveRows = liveRows.map((r) => ({ ...r }));
-    const prevStats = queueStats ? { ...queueStats } : null;
+    const prevLiveRows = structuredClone(liveRows);
+    const prevStats = queueStats ? structuredClone(queueStats) : null;
     const target = liveRows.find((r) => sameTokenId(r.id, tokenId));
     const st = String(target?.status || '').toLowerCase();
     const wasActive = st === 'waiting' || st === 'arrived' || st === 'in_consultation';
 
-    setActionBusyId(tokenId);
+    setLoadingTokenId(String(tokenId));
     setLiveRows((rows) => rows.filter((r) => !sameTokenId(r.id, tokenId)));
     setQueueStats((s) => {
       if (!s) return s;
@@ -797,7 +754,7 @@ export default function QueueManagement() {
       if (prevStats) setQueueStats(prevStats);
       toast.error(getApiErrorDetail(err, 'Could not cancel token'));
     } finally {
-      setActionBusyId(null);
+      setLoadingTokenId(null);
     }
   };
 
@@ -811,16 +768,6 @@ export default function QueueManagement() {
             Pick a date to load that day&apos;s queue (including future days). Filter by doctor to see that
             station&apos;s patients.
           </p>
-          {clinicId && (
-            <p className="text-xs font-medium text-slate-400">
-              Clinic ID {clinicId}
-              {canReadClinicRoster && apiMembers
-                ? ' · Staff roster from API'
-                : canReadClinicRoster
-                  ? ' · Loading members…'
-                  : ''}
-            </p>
-          )}
         </div>
 
         <div className="flex w-full flex-col gap-3 sm:flex-row sm:justify-end xl:w-auto xl:shrink-0">
@@ -828,8 +775,7 @@ export default function QueueManagement() {
             type="button"
             onClick={() => {
               void refreshQueueData('background', { force: true });
-              if (canReadClinicRoster) void loadApiMembers();
-              else void loadBookable();
+              if (!canReadClinicRoster) void loadBookable();
             }}
             disabled={bgRefreshing}
             className="inline-flex items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white px-5 py-3 text-sm font-semibold text-slate-700 shadow-sm transition-all hover:bg-slate-50 disabled:opacity-60"
@@ -872,18 +818,6 @@ export default function QueueManagement() {
             <ChevronDown className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
           </div>
         </label>
-        <p className="text-xs font-medium text-slate-500 sm:max-w-md sm:text-right">
-          {sseAllDoctors ? (
-            <>
-              All-doctors metrics stream via{' '}
-              <code className="text-[11px]">/queue/stream</code> (SSE). Per-doctor view uses the REST/RPC APIs.
-            </>
-          ) : (
-            <>
-              Metrics from <code className="text-[11px]">/api/v1/queue/stats</code>. Staff from clinic members API.
-            </>
-          )}
-        </p>
       </div>
 
       <section className="overflow-hidden rounded-[40px] bg-gradient-to-br from-[#2563eb] to-[#1d4ed8] p-6 text-white shadow-[0_30px_90px_-20px_rgba(37,99,235,0.35)] md:p-8">
@@ -1035,48 +969,60 @@ export default function QueueManagement() {
                       {row.status === 'waiting' && (
                         <button
                           type="button"
-                          disabled={actionBusyId === row.id}
+                          disabled={loadingTokenId === String(row.id)}
                           onClick={() => {
                             void runStatus(row.id, 'arrived');
                           }}
-                          className="rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                          className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                         >
+                          {loadingTokenId === String(row.id) ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                          ) : null}
                           Arrived
                         </button>
                       )}
                       {canCancel(row.status) && (
                         <button
                           type="button"
-                          disabled={actionBusyId === row.id}
+                          disabled={loadingTokenId === String(row.id)}
                           onClick={() => {
                             void runCancel(row.id);
                           }}
-                          className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
                         >
+                          {loadingTokenId === String(row.id) ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                          ) : null}
                           Cancel
                         </button>
                       )}
                       {canShift(row.status) && (
                         <button
                           type="button"
-                          disabled={actionBusyId === row.id}
+                          disabled={loadingTokenId === String(row.id)}
                           onClick={() => {
                             void runShift(row.id);
                           }}
-                          className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                         >
+                          {loadingTokenId === String(row.id) ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                          ) : null}
                           Shift token
                         </button>
                       )}
                       {canStart(row.status) && (
                         <button
                           type="button"
-                          disabled={actionBusyId === row.id}
+                          disabled={loadingTokenId === String(row.id)}
                           onClick={() => {
                             void runStatus(row.id, 'in_consultation');
                           }}
-                          className="rounded-xl bg-[#2563eb] px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                          className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#2563eb] px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
                         >
+                          {loadingTokenId === String(row.id) ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                          ) : null}
                           Start consultation
                         </button>
                       )}
@@ -1085,7 +1031,7 @@ export default function QueueManagement() {
                           <EndConsultationSplit
                             compact
                             disabled={false}
-                            busy={actionBusyId === row.id}
+                            busy={loadingTokenId === String(row.id)}
                             onEndNormal={() =>
                               runStatus(row.id, 'completed', { is_follow_up: false }, { rethrowError: true })
                             }

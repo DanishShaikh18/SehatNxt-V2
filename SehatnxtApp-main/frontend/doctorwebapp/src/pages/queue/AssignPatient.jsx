@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ChevronDown,
@@ -11,10 +11,10 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getAccessToken } from '@/services/api';
-import { fetchUserProfile, resolveClinicId, readPersistedClinicIdFromStorage } from '@/services/userProfile';
-import { applyProfileToSession } from '@/lib/approvalPipeline';
+import { resolveClinicId, readPersistedClinicIdFromStorage } from '@/services/userProfile';
 import { mergePageNavCache, readPageNavCache, pageNavKeys } from '@/lib/pageNavCache';
-import { fetchClinicMembers, postWalkIn } from '@/services/clinicApi';
+import { postWalkIn, fetchAvailableSlots } from '@/services/clinicApi';
+import { useClinicData } from '@/context/GlobalDataContext';
 import { todayLocalYyyyMmDd, isUuidString } from '@/lib/dateLocal';
 import { getApiErrorDetail } from '@/lib/apiError';
 import { slotHasServerBreakFlag } from '@/lib/slotScheduledBreaks';
@@ -29,6 +29,22 @@ function initials(name = '') {
     .map((p) => p[0])
     .join('')
     .toUpperCase();
+}
+
+const SLOT_PERIODS = ['Morning', 'Afternoon', 'Evening', 'Night'];
+
+function emptySlotGrouped() {
+  return Object.fromEntries(SLOT_PERIODS.map((p) => [p, []]));
+}
+
+function addDaysIso(isoYyyyMmDd, deltaDays) {
+  const d = new Date(`${isoYyyyMmDd}T12:00:00`);
+  if (Number.isNaN(d.getTime())) return isoYyyyMmDd;
+  d.setDate(d.getDate() + deltaDays);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
 }
 
 function getDatesAhead(count = 7) {
@@ -125,27 +141,20 @@ export default function AssignPatient() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { isClinicOwner, isOwner, isReceptionist, role: roleFromCtx } = useUserRole();
+  const { currentUser: me, clinicId: ctxClinicId, members: clinicMembers, membersLoading } =
+    useClinicData();
+  const slotCache = useRef({});
 
-  const [me, setMe] = useState(null);
   /** Same stable id + session fallback as Queue Management so nav cache hits on return visits. */
   const clinicId = useMemo(() => {
+    const fromCtx = ctxClinicId;
     const fromProfile = me != null ? resolveClinicId(me) : null;
     const fromSession = readPersistedClinicIdFromStorage();
-    const raw = fromProfile ?? fromSession;
+    const raw = fromCtx ?? fromProfile ?? fromSession;
     return raw != null && raw !== '' ? String(raw) : null;
-  }, [me]);
+  }, [me, ctxClinicId]);
 
   const doctorListNavKey = clinicId ? pageNavKeys.queueClinicDoctorLists(clinicId) : null;
-
-  useEffect(() => {
-    if (!getAccessToken()) return;
-    fetchUserProfile()
-      .then((p) => {
-        setMe(p);
-        applyProfileToSession(p);
-      })
-      .catch(() => {});
-  }, []);
 
   const presetDoctorId = searchParams.get('doctorId') ?? '';
   const [doctorOptions, setDoctorOptions] = useState([]);
@@ -164,6 +173,29 @@ export default function AssignPatient() {
     }
   }, [presetDoctorId]);
 
+  const prefetchWeekSlots = useCallback(
+    async (docId) => {
+      if (!docId || !clinicId) return;
+      const t0 = todayLocalYyyyMmDd();
+      const dates = Array.from({ length: 7 }, (_, i) => addDaysIso(t0, i));
+      await Promise.all(
+        dates.map(async (iso) => {
+          const k = `${docId}_${iso}`;
+          if (slotCache.current[k]) return;
+          try {
+            const res = await fetchAvailableSlots(docId, iso, { clinicId });
+            const g =
+              res?.grouped && typeof res.grouped === 'object' ? res.grouped : emptySlotGrouped();
+            slotCache.current[k] = g;
+          } catch {
+            /* best-effort prefetch */
+          }
+        }),
+      );
+    },
+    [clinicId],
+  );
+
   useEffect(() => {
     if (!getAccessToken() || !clinicId || !doctorListNavKey) return;
 
@@ -175,7 +207,6 @@ export default function AssignPatient() {
         me?.raw?.doctor_profile?.is_clinic_owner,
     );
     const receptionistEffective = isReceptionist || roleLower === 'receptionist';
-    /** Same clinic roster as Queue Management (members API for owner + receptionist). */
     const useClinicMembersRoster = ownerEffective || receptionistEffective;
     const staffDoctorOnly = roleLower === 'doctor' && !ownerEffective;
 
@@ -186,7 +217,13 @@ export default function AssignPatient() {
 
     const snap = readPageNavCache(doctorListNavKey);
     let cachedList = null;
-    if (useClinicMembersRoster && snap?.apiMembers?.doctors?.length) {
+    if (useClinicMembersRoster && clinicMembers?.doctors?.length) {
+      cachedList = clinicMembers.doctors.map((d) => ({
+        id: String(d.id),
+        name: d.name,
+        spec: d.role || d.specialization || 'Doctor',
+      }));
+    } else if (useClinicMembersRoster && snap?.apiMembers?.doctors?.length) {
       cachedList = snap.apiMembers.doctors.map((d) => ({
         id: String(d.id),
         name: d.name,
@@ -207,65 +244,72 @@ export default function AssignPatient() {
     if (cachedList?.length) {
       setDoctorOptions(cachedList);
       applyPresetOrDefault(cachedList);
+      setDoctorsLoading(false);
+    } else if (useClinicMembersRoster && membersLoading) {
+      setDoctorsLoading(true);
+    } else {
+      setDoctorsLoading(!cachedList?.length);
     }
-    setDoctorsLoading(!cachedList?.length);
 
-    const load = async () => {
-      try {
-        let list = [];
-
-        if (staffDoctorOnly && me?.id) {
-          list = [
-            {
-              id: String(me.id),
-              name: me.name || 'Me',
-              spec: me.raw?.doctor_profile?.specialization || 'Doctor',
-            },
-          ];
-          setDoctorOptions(list);
-          if (isUuidString(presetDoctorId) && list.some((d) => d.id === presetDoctorId)) {
-            setSelectedDoctorId(presetDoctorId);
-          } else {
-            setSelectedDoctorId(String(me.id));
-          }
-          return;
-        }
-
-        if (useClinicMembersRoster && clinicId) {
-          const data = await fetchClinicMembers(clinicId);
-          const raw = Array.isArray(data?.doctors) ? data.doctors : [];
-          list = raw.map((d) => ({
-            id: String(d.id),
-            name: d.name,
-            spec: d.role || d.specialization || 'Doctor',
-          }));
-          setDoctorOptions(list);
-          mergePageNavCache(doctorListNavKey, { apiMembers: data });
-          applyPresetOrDefault(list);
-          return;
-        }
-
-        setDoctorOptions([]);
-      } catch (err) {
-        if (!cachedList?.length) {
-          toast.error(getApiErrorDetail(err, 'Could not load doctors'));
-        }
-      } finally {
-        setDoctorsLoading(false);
+    if (staffDoctorOnly && me?.id) {
+      const list = [
+        {
+          id: String(me.id),
+          name: me.name || 'Me',
+          spec: me.raw?.doctor_profile?.specialization || 'Doctor',
+        },
+      ];
+      setDoctorOptions(list);
+      if (isUuidString(presetDoctorId) && list.some((d) => d.id === presetDoctorId)) {
+        setSelectedDoctorId(presetDoctorId);
+      } else {
+        setSelectedDoctorId(String(me.id));
       }
-    };
+      setDoctorsLoading(false);
+      return;
+    }
 
-    void load();
+    if (useClinicMembersRoster && clinicId) {
+      if (clinicMembers && Array.isArray(clinicMembers.doctors) && clinicMembers.doctors.length) {
+        if (doctorListNavKey) mergePageNavCache(doctorListNavKey, { apiMembers: clinicMembers });
+        const list = clinicMembers.doctors.map((d) => ({
+          id: String(d.id),
+          name: d.name,
+          spec: d.role || d.specialization || 'Doctor',
+        }));
+        setDoctorOptions(list);
+        applyPresetOrDefault(list);
+      } else if (!membersLoading) {
+        setDoctorOptions([]);
+      }
+      setDoctorsLoading(membersLoading && !(clinicMembers?.doctors?.length > 0));
+      return;
+    }
+
+    setDoctorOptions([]);
+    setDoctorsLoading(false);
   }, [
     clinicId,
     doctorListNavKey,
     me,
+    clinicMembers,
+    membersLoading,
     isClinicOwner,
     isOwner,
     isReceptionist,
     roleFromCtx,
     applyPresetOrDefault,
   ]);
+
+  useEffect(() => {
+    if (!isUuidString(selectedDoctorId) || !clinicId) return;
+    void prefetchWeekSlots(selectedDoctorId);
+  }, [selectedDoctorId, clinicId, prefetchWeekSlots]);
+
+  useEffect(() => {
+    if (!isUuidString(selectedDoctorId)) return;
+    setSelectedDateIdx(0);
+  }, [selectedDoctorId]);
 
   const selectedDoctor = useMemo(
     () => doctorOptions.find((d) => d.id === selectedDoctorId) ?? null,
@@ -542,6 +586,7 @@ export default function AssignPatient() {
                 selectedSlotId={selectedSlotId}
                 onPickAvailable={handleSlotPick}
                 clinicId={clinicId}
+                slotCacheRef={slotCache}
               />
             ) : (
               <div className="flex min-h-[200px] items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50">

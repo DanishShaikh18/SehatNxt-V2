@@ -56,9 +56,17 @@ function SlotGridSkeleton() {
  * onPickAvailable({ type: 'walkin', slot })
  *
  * - In-memory cache + in-flight dedupe (instant when revisiting date/doctor).
- * - Prefetches today + next 2 calendar days when doctor + clinic are known.
+ * - Prefetches today + next 6 calendar days (parallel) when doctor + clinic are known.
+ * - Optional `slotCacheRef` (parent-owned plain object) uses keys `doctorId_date` for cross-screen warm cache.
  */
-export default function QueueSlotBoard({ doctorId, queueDate, selectedSlotId, onPickAvailable, clinicId = null }) {
+export default function QueueSlotBoard({
+  doctorId,
+  queueDate,
+  selectedSlotId,
+  onPickAvailable,
+  clinicId = null,
+  slotCacheRef = null,
+}) {
   const [grouped, setGrouped] = useState(() => emptyGrouped());
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(null);
@@ -66,9 +74,18 @@ export default function QueueSlotBoard({ doctorId, queueDate, selectedSlotId, on
   const cacheRef = useRef(new Map());
   const inflightRef = useRef(new Map());
 
+  const sharedKey = useCallback(
+    (dateIso) => (doctorId && dateIso ? `${doctorId}_${dateIso}` : null),
+    [doctorId],
+  );
+
   const loadSlots = useCallback(
     async (dateIso, { silent = false } = {}) => {
       if (!doctorId || !dateIso) return null;
+      const sk = slotCacheRef ? sharedKey(dateIso) : null;
+      if (sk && slotCacheRef.current[sk]) {
+        return slotCacheRef.current[sk];
+      }
       const key = cacheKey(doctorId, dateIso, clinicId);
       if (cacheRef.current.has(key)) {
         return cacheRef.current.get(key);
@@ -79,6 +96,9 @@ export default function QueueSlotBoard({ doctorId, queueDate, selectedSlotId, on
           .then((res) => {
             const g = res?.grouped && typeof res.grouped === 'object' ? res.grouped : emptyGrouped();
             cacheRef.current.set(key, g);
+            if (slotCacheRef && sk) {
+              slotCacheRef.current[sk] = g;
+            }
             return g;
           })
           .catch((err) => {
@@ -97,18 +117,15 @@ export default function QueueSlotBoard({ doctorId, queueDate, selectedSlotId, on
         return null;
       }
     },
-    [doctorId, clinicId],
+    [doctorId, clinicId, slotCacheRef, sharedKey],
   );
 
-  /** Prefetch rolling 3 days (today local +2) for snappy date switches. */
+  /** Prefetch rolling week (today local +6) in parallel for snappy date switches. */
   useEffect(() => {
     if (!doctorId || !clinicId) return;
     const t0 = todayLocalYyyyMmDd();
-    const dates = [t0, addDaysIso(t0, 1), addDaysIso(t0, 2)];
-    for (const iso of dates) {
-      if (iso === queueDate) continue;
-      void loadSlots(iso, { silent: true }).catch(() => {});
-    }
+    const dates = Array.from({ length: 7 }, (_, i) => addDaysIso(t0, i)).filter((iso) => iso !== queueDate);
+    void Promise.all(dates.map((iso) => loadSlots(iso, { silent: true }).catch(() => null)));
   }, [doctorId, clinicId, loadSlots, queueDate]);
 
   useEffect(() => {
@@ -121,7 +138,9 @@ export default function QueueSlotBoard({ doctorId, queueDate, selectedSlotId, on
 
     let cancelled = false;
     const key = cacheKey(doctorId, queueDate, clinicId);
-    const cached = cacheRef.current.get(key);
+    const sk = sharedKey(queueDate);
+    const sharedCached = sk && slotCacheRef ? slotCacheRef.current[sk] : null;
+    const cached = sharedCached || cacheRef.current.get(key);
 
     if (cached) {
       setGrouped(cached);
@@ -150,7 +169,7 @@ export default function QueueSlotBoard({ doctorId, queueDate, selectedSlotId, on
     return () => {
       cancelled = true;
     };
-  }, [doctorId, queueDate, clinicId, loadSlots]);
+  }, [doctorId, queueDate, clinicId, loadSlots, slotCacheRef, sharedKey]);
 
   const totalSlots = useMemo(
     () => PERIODS.reduce((n, p) => n + (grouped[p]?.length || 0), 0),
@@ -160,6 +179,8 @@ export default function QueueSlotBoard({ doctorId, queueDate, selectedSlotId, on
   const retry = () => {
     if (!doctorId || !queueDate) return;
     const key = cacheKey(doctorId, queueDate, clinicId);
+    const sk = sharedKey(queueDate);
+    if (sk && slotCacheRef) delete slotCacheRef.current[sk];
     cacheRef.current.delete(key);
     setLoadError(null);
     setLoading(true);

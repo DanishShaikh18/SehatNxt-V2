@@ -1,6 +1,7 @@
 import axios from 'axios';
 
 import { clearPendingRegistryCache } from '@/lib/adminRegistryCache';
+import { clearAllCache } from '@/utils/cache';
 
 const ADMIN_TOKEN = 'admin_token';
 
@@ -10,6 +11,7 @@ export function getAdminToken() {
 
 /** Clear admin auth without importing authService (avoids circular imports). */
 function clearAdminAuthStorage() {
+  clearAllCache();
   localStorage.removeItem('admin_session');
   localStorage.removeItem(ADMIN_TOKEN);
   localStorage.removeItem('admin_refresh_token');

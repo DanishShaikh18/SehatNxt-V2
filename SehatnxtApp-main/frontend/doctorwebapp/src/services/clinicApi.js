@@ -173,6 +173,11 @@ export async function fetchScheduledBreaks(clinicId, { breakDate, doctorId } = {
   return Array.isArray(data) ? data : [];
 }
 
+/** DELETE /api/v1/clinics/{id}/scheduled-breaks/{breakId} */
+export async function deleteScheduledBreak(clinicId, breakId) {
+  await api.delete(`/api/v1/clinics/${clinicId}/scheduled-breaks/${breakId}`);
+}
+
 /** GET /api/v1/queue/stats — pass doctor_id or clinic_id; optional axios config (signal) */
 export async function fetchQueueStats({ doctorId, clinicId, queueDate, ...requestConfig }) {
   const params = {};

@@ -6,7 +6,7 @@ import logging
 from datetime import date
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from jose import JWTError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -269,6 +269,19 @@ async def list_scheduled_breaks_route(
     return success_response(message="Scheduled breaks.", data=result)
 
 
+@router.delete("/{clinic_id}/scheduled-breaks/{break_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_scheduled_break_route(
+    clinic_id: UUID,
+    break_id: UUID,
+    actor: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Remove a planned break window."""
+    await scheduled_break_service.delete_scheduled_break(db, actor, clinic_id, break_id)
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.post("/join", status_code=status.HTTP_200_OK)
 async def join_clinic_route(
     data: ClinicJoinRequest,
@@ -297,11 +310,13 @@ async def join_clinic_by_code_route(
 @router.get("/{clinic_id}/members")
 async def clinic_members(
     clinic_id: UUID,
+    response: Response,
     actor: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """List doctors and receptionists (clinic owner only)."""
     result = await clinic_service.list_clinic_members(db, actor, clinic_id)
+    response.headers["Cache-Control"] = "private, max-age=300"
     return success_response(message="Members fetched.", data=result)
 
 
@@ -344,9 +359,11 @@ async def set_member_active(
 @router.get("/{clinic_id}")
 async def get_clinic(
     clinic_id: UUID,
+    response: Response,
     _user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Get clinic details by ID."""
     result = await clinic_service.get_clinic(db, clinic_id)
+    response.headers["Cache-Control"] = "private, max-age=600"
     return success_response(message="Clinic fetched.", data=result)
