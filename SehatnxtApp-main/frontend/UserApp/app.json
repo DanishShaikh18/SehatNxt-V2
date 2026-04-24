@@ -3,6 +3,7 @@
     "name": "Sehat Nxt",
     "slug": "sehatnxt-userapp",
     "version": "1.0.0",
+    "scheme": "sehatnxt",
     "orientation": "portrait",
     "icon": "./assets/public/Sehatnxtlogo-app-icon.png",
     "userInterfaceStyle": "automatic",
@@ -64,9 +65,9 @@
     ],
     "extra": {
       "eas": {
-        "projectId": "03a6295c-b399-450b-aaf9-2b4af9c1f59e"
+        "projectId": "08e8e7bc-613c-4a70-8600-2463429b2b4e"
       }
     },
-    "owner": "ceokapil01"
+    "owner": "ffffffchbchjj"
   }
 }

@@ -98,6 +98,33 @@ async def clinic_queue_completed(
     return success_response(message="Completed queue.", data=data)
 
 
+@router.get("/{clinic_id}/queue/snapshot")
+async def clinic_queue_snapshot(
+    clinic_id: UUID,
+    queue_date: date | None = Query(None, description="Queue day (YYYY-MM-DD); defaults to today (IST)"),
+    follow_up_only: bool = Query(False, description="Only completed visits flagged for follow-up"),
+    actor: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Aggregate stats + live + completed in one response (one DB session — faster than three HTTP calls)."""
+    qd = queue_date or now_ist().date()
+    bundle = await queue_service.get_clinic_queue_page_bundle(
+        db, actor, clinic_id, qd, follow_up_only
+    )
+    appointments_today = await appointment_service.count_non_cancelled_for_clinic_on_date(
+        db, clinic_id, qd
+    )
+    stats_out = {**bundle["stats"], "appointments_today": appointments_today}
+    return success_response(
+        message="Queue snapshot.",
+        data={
+            "stats": stats_out,
+            "live": bundle["live"],
+            "completed": bundle["completed"],
+        },
+    )
+
+
 @router.get("/search")
 async def search_clinics(
     q: str = Query("", description="Filter by name or city"),

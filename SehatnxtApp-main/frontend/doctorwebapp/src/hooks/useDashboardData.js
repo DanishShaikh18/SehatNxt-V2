@@ -119,11 +119,14 @@ export function useDashboardData(doctorId, date = new Date().toISOString().split
     };
   }, [doctorId, date, fetchData]);
 
+  /** Stable identity — callers (e.g. QueueManagement refreshQueueData) must not get a new ref every render. */
+  const refetch = useCallback(() => fetchData({ soft: true }), [fetchData]);
+
   return {
     data,
     loading,
     refreshing,
     error,
-    refetch: () => fetchData({ soft: true }),
+    refetch,
   };
 }

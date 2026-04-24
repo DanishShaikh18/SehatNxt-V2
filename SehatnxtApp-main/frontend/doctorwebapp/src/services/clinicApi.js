@@ -227,6 +227,25 @@ export async function patchTokenStatus(tokenId, status, extras) {
   return data;
 }
 
+/**
+ * GET /api/v1/clinics/{id}/queue/snapshot — stats + live + completed in one request (all-doctors queue view).
+ */
+export async function fetchClinicQueueSnapshot(clinicId, { queueDate, followUpOnly = false, signal } = {}) {
+  const params = {};
+  if (queueDate) params.queue_date = queueDate;
+  if (followUpOnly) params.follow_up_only = true;
+  const { data } = await api.get(`/api/v1/clinics/${clinicId}/queue/snapshot`, {
+    params,
+    ...(signal ? { signal } : {}),
+  });
+  const stats = data?.stats && typeof data.stats === 'object' ? data.stats : {};
+  return {
+    stats,
+    live: Array.isArray(data?.live) ? data.live : [],
+    completed: Array.isArray(data?.completed) ? data.completed : [],
+  };
+}
+
 /** GET /api/v1/clinics/{id}/queue/completed — completed rows for receptionist dashboard */
 export async function fetchClinicQueueCompleted(clinicId, { queueDate, doctorId, followUpOnly, ...requestConfig } = {}) {
   const params = {};

@@ -25,9 +25,9 @@ import DoctorDashboard from '@/pages/dashboard/DoctorDashboard';
 import { slotHasServerBreakFlag } from '@/lib/slotScheduledBreaks';
 import {
   fetchClinicMembers,
-  fetchClinicStats,
   fetchClinicQueueLive,
   fetchClinicQueueCompleted,
+  fetchClinicQueueSnapshot,
   fetchCompletedQueueByDoctorQueues,
   fetchBookableDoctors,
   fetchAvailableSlots,
@@ -296,38 +296,23 @@ export default function QueueManagement() {
             });
           }
         } else {
-          let statsPromise;
-          if (filterDoctorId === 'all') {
-            statsPromise = fetchClinicStats(clinicId, queueDate, { signal });
-          } else {
+          if (filterDoctorId !== 'all') {
             if (!signal.aborted) setStatsLoading(false);
             if (!signal.aborted) setBgRefreshing(false);
             setCompletedRows([]);
             return;
           }
-          const rowsPromise = fetchClinicQueueLive(clinicId, {
+          /** One HTTP round-trip: backend uses a single DB session (important when API uses NullPool). */
+          const pack = await fetchClinicQueueSnapshot(clinicId, {
             queueDate,
-            doctorId: filterDoctorId === 'all' ? undefined : filterDoctorId,
+            followUpOnly: showFollowUpOnly,
             signal,
           });
-          const [statsData, rows] = await Promise.all([statsPromise, rowsPromise]);
           if (signal.aborted) return;
-          const list = Array.isArray(rows) ? rows : [];
+          const statsData = pack.stats || {};
+          const list = pack.live;
 
-          let doneList = [];
-          try {
-            doneList = await fetchClinicQueueCompleted(clinicId, {
-              queueDate,
-              doctorId: undefined,
-              followUpOnly: showFollowUpOnly,
-              signal,
-            });
-          } catch (err) {
-            if (!isAbortError(err) && !signal.aborted) {
-              console.warn('[QueueManagement] /queue/completed failed:', err);
-            }
-          }
-          if (!Array.isArray(doneList)) doneList = [];
+          let doneList = Array.isArray(pack.completed) ? pack.completed : [];
 
           const completedCount = Number(statsData?.completed ?? 0);
           const needDoctorQueueFallback =
