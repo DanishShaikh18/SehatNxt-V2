@@ -32,6 +32,9 @@ function normalizeRpcResult(raw) {
   };
 }
 
+/** Coalesce rapid `queue_tokens` events (multi-column updates, replicas) into one RPC. */
+const REALTIME_REFETCH_DEBOUNCE_MS = 600;
+
 /**
  * Single RPC load for doctor-day dashboard + realtime refresh on queue_tokens.
  * Pass falsy doctorId to disable (no RPC, no channel).
@@ -92,6 +95,14 @@ export function useDashboardData(doctorId, date = new Date().toISOString().split
       };
     }
     let channel;
+    let debounceTimer = null;
+    const scheduleSoftRefetch = () => {
+      if (debounceTimer != null) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        void fetchData({ soft: true });
+      }, REALTIME_REFETCH_DEBOUNCE_MS);
+    };
     try {
       channel = supabase
         .channel(`queue-${doctorId}-${date}`)
@@ -104,7 +115,7 @@ export function useDashboardData(doctorId, date = new Date().toISOString().split
             filter: `doctor_id=eq.${doctorId}`,
           },
           () => {
-            void fetchData({ soft: true });
+            scheduleSoftRefetch();
           },
         )
         .subscribe();
@@ -113,6 +124,7 @@ export function useDashboardData(doctorId, date = new Date().toISOString().split
     }
     return () => {
       mountedRef.current = false;
+      if (debounceTimer != null) clearTimeout(debounceTimer);
       if (channel && supabase) {
         Promise.resolve(supabase.removeChannel(channel)).catch(() => {});
       }

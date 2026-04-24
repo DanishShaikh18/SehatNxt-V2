@@ -13,7 +13,8 @@ import {
   deleteToken,
 } from '@/services/clinicApi';
 import { isSupabaseConfigured } from '@/lib/supabaseClient';
-import { getApiErrorDetail } from '@/lib/apiError';
+import { getApiErrorDetail, isBenignQueueCompleteDuplicateError } from '@/lib/apiError';
+import { mergeLiveRowsWithPending, mergeReorderTokenRow } from '@/lib/queueTokenMerge';
 import {
   readDoctorDashboardNavCache,
   writeDoctorDashboardNavCache,
@@ -77,11 +78,38 @@ export default function DoctorDashboard() {
   const [consultEndBusy, setConsultEndBusy] = useState(false);
   const [restLoading, setRestLoading] = useState(false);
   const lastSnapshotRef = useRef(null);
+  const tokensRef = useRef(tokens);
+  tokensRef.current = tokens;
+  const pendingActionsRef = useRef(new Set());
+  const pendingUnlockTimersRef = useRef(new Map());
+  const processingIdsRef = useRef(new Set());
 
   const wsDebounceRef = useRef(null);
   const queueDay = useMemo(() => todayIso(), []);
 
   const { data, loading: dashLoading, refreshing, error, refetch } = useDashboardData(doctorId, queueDay);
+
+  const clearPendingUnlock = useCallback((tokenId) => {
+    const id = String(tokenId);
+    const t = pendingUnlockTimersRef.current.get(id);
+    if (t != null) {
+      clearTimeout(t);
+      pendingUnlockTimersRef.current.delete(id);
+    }
+  }, []);
+
+  const schedulePendingUnlock = useCallback(
+    (tokenId) => {
+      const id = String(tokenId);
+      clearPendingUnlock(id);
+      const t = setTimeout(() => {
+        pendingUnlockTimersRef.current.delete(id);
+        pendingActionsRef.current.delete(id);
+      }, 3000);
+      pendingUnlockTimersRef.current.set(id, t);
+    },
+    [clearPendingUnlock],
+  );
 
   const reloadQueue = useCallback(async () => {
     if (isSupabaseConfigured) {
@@ -112,6 +140,13 @@ export default function DoctorDashboard() {
     }
   }, [doctorId, queueDay, refetch]);
 
+  /** With Supabase, skip immediate refetch after PATCH — debounced realtime updates the RPC snapshot. */
+  const afterMutationSync = useCallback(() => {
+    if (!isSupabaseConfigured) {
+      void reloadQueue();
+    }
+  }, [isSupabaseConfigured, reloadQueue]);
+
   useEffect(() => {
     if (error) toast.error(error);
   }, [error]);
@@ -120,15 +155,35 @@ export default function DoctorDashboard() {
     if (!isSupabaseConfigured || !doctorId) return;
     const q = data?.live_queue;
     if (!Array.isArray(q)) return;
-    const sorted = [...q].sort((a, b) => (a.token_number || 0) - (b.token_number || 0));
+    const prev = tokensRef.current;
+    const merged = mergeLiveRowsWithPending(prev, q, pendingActionsRef.current);
+    const sorted = [...merged].sort((a, b) => (a.token_number || 0) - (b.token_number || 0));
+    const snap = buildDoctorSnapshotFromRpc(sorted, queueDay);
     setTokens(sorted);
-    setSnapshot(buildDoctorSnapshotFromRpc(sorted, queueDay));
+    setSnapshot(snap);
     writeDoctorDashboardNavCache({
       doctorId,
-      snapshot: buildDoctorSnapshotFromRpc(sorted, queueDay),
+      snapshot: snap,
       tokens: sorted,
     });
   }, [data?.live_queue, queueDay, doctorId]);
+
+  useEffect(() => {
+    return () => {
+      for (const t of pendingUnlockTimersRef.current.values()) {
+        clearTimeout(t);
+      }
+      pendingUnlockTimersRef.current.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    pendingActionsRef.current.clear();
+    for (const t of pendingUnlockTimersRef.current.values()) {
+      clearTimeout(t);
+    }
+    pendingUnlockTimersRef.current.clear();
+  }, [doctorId]);
 
   useEffect(() => {
     if (isSupabaseConfigured || !doctorId) return;
@@ -171,8 +226,13 @@ export default function DoctorDashboard() {
     profileLoading || (!!doctorId && (isSupabaseConfigured ? dashLoading : restLoading));
   const refreshingUi = isSupabaseConfigured ? refreshing : restLoading;
 
+  /**
+   * REST-only queue path: WebSocket nudges full reload.
+   * When Supabase is configured, `useDashboardData` already subscribes to `queue_tokens` — a second WS
+   * would duplicate every `get_dashboard_data` RPC and flood `/refresh` (JWT) + preflights.
+   */
   useEffect(() => {
-    if (!doctorId) return;
+    if (!doctorId || isSupabaseConfigured) return;
     const url = queueWsUrl(doctorId, queueDate);
     let ws;
     try {
@@ -213,161 +273,263 @@ export default function DoctorDashboard() {
 
   const runStatus = async (tokenId, status, completionExtras = undefined, opts = {}) => {
     const { rethrowError = false } = opts;
-    if (status === 'arrived') {
-      const prevTokens = tokens.map((t) => ({ ...t }));
-      const prevSnapshot = snapshot
-        ? {
-            ...snapshot,
-            current: snapshot.current ? { ...snapshot.current } : snapshot.current,
-            next_in_line: snapshot.next_in_line ? { ...snapshot.next_in_line } : snapshot.next_in_line,
-          }
-        : null;
-      setTokens((ts) =>
-        ts.map((t) => (sameTokenId(t.id, tokenId) ? { ...t, status: 'arrived' } : t)),
-      );
-      setSnapshot((s) => {
-        if (!s?.next_in_line || !sameTokenId(s.next_in_line.id, tokenId)) return s;
-        return { ...s, next_in_line: { ...s.next_in_line, status: 'arrived' } };
-      });
-      try {
-        await patchTokenStatus(tokenId, status);
-        window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-          void reloadQueue();
-      } catch (err) {
-        setTokens(prevTokens);
-        setSnapshot(prevSnapshot);
-        toast.error(
-          getApiErrorDetail(err, 'Failed to mark arrival. Please check backend connection.'),
-        );
-      }
-      return;
-    }
+    const tid = String(tokenId);
+    if (processingIdsRef.current.has(tid)) return;
+    processingIdsRef.current.add(tid);
 
-    if (status === 'in_consultation') {
-      const n = snapshot?.next_in_line;
-      if (!n || !sameTokenId(n.id, tokenId)) {
+    try {
+      if (status === 'arrived') {
+        pendingActionsRef.current.add(tid);
+        const prevTokens = tokens.map((t) => ({ ...t }));
+        const prevSnapshot = snapshot
+          ? {
+              ...snapshot,
+              current: snapshot.current ? { ...snapshot.current } : snapshot.current,
+              next_in_line: snapshot.next_in_line ? { ...snapshot.next_in_line } : snapshot.next_in_line,
+            }
+          : null;
+        setTokens((ts) =>
+          ts.map((t) => (sameTokenId(t.id, tokenId) ? { ...t, status: 'arrived' } : t)),
+        );
+        setSnapshot((s) => {
+          if (!s?.next_in_line || !sameTokenId(s.next_in_line.id, tokenId)) return s;
+          return { ...s, next_in_line: { ...s.next_in_line, status: 'arrived' } };
+        });
         try {
           await patchTokenStatus(tokenId, status);
+          schedulePendingUnlock(tid);
           window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-          void reloadQueue();
+          afterMutationSync();
         } catch (err) {
+          clearPendingUnlock(tid);
+          pendingActionsRef.current.delete(tid);
+          setTokens(prevTokens);
+          setSnapshot(prevSnapshot);
+          toast.error(
+            getApiErrorDetail(err, 'Failed to mark arrival. Please check backend connection.'),
+          );
+        }
+        return;
+      }
+
+      if (status === 'in_consultation') {
+        pendingActionsRef.current.add(tid);
+        const n = snapshot?.next_in_line;
+        if (!n || !sameTokenId(n.id, tokenId)) {
+          try {
+            await patchTokenStatus(tokenId, status);
+            schedulePendingUnlock(tid);
+            window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+            afterMutationSync();
+          } catch (err) {
+            clearPendingUnlock(tid);
+            pendingActionsRef.current.delete(tid);
+            toast.error(getApiErrorDetail(err, 'Action failed'));
+          }
+          return;
+        }
+        const prevTokens = tokens.map((t) => ({ ...t }));
+        const prevSnapshot = cloneDoctorSnapshot(snapshot);
+        const nextTokens = tokens.map((t) =>
+          sameTokenId(t.id, tokenId) ? { ...t, status: 'in_consultation' } : t,
+        );
+        setTokens(nextTokens);
+        setSnapshot((s) => {
+          if (!s) return s;
+          return {
+            ...s,
+            current: { ...n, status: 'in_consultation' },
+            next_in_line: pickNextInLineFromTokens(nextTokens, [tokenId]),
+          };
+        });
+        try {
+          await patchTokenStatus(tokenId, status);
+          schedulePendingUnlock(tid);
+          window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+          afterMutationSync();
+        } catch (err) {
+          clearPendingUnlock(tid);
+          pendingActionsRef.current.delete(tid);
+          setTokens(prevTokens);
+          setSnapshot(prevSnapshot);
           toast.error(getApiErrorDetail(err, 'Action failed'));
         }
         return;
       }
-      const prevTokens = tokens.map((t) => ({ ...t }));
-      const prevSnapshot = cloneDoctorSnapshot(snapshot);
-      const nextTokens = tokens.map((t) =>
-        sameTokenId(t.id, tokenId) ? { ...t, status: 'in_consultation' } : t,
-      );
-      setTokens(nextTokens);
-      setSnapshot((s) => {
-        if (!s) return s;
-        return {
-          ...s,
-          current: { ...n, status: 'in_consultation' },
-          next_in_line: pickNextInLineFromTokens(nextTokens, [tokenId]),
-        };
-      });
-      try {
-        await patchTokenStatus(tokenId, status);
-        window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-          void reloadQueue();
-      } catch (err) {
-        setTokens(prevTokens);
-        setSnapshot(prevSnapshot);
-        toast.error(getApiErrorDetail(err, 'Action failed'));
-      }
-      return;
-    }
 
-    if (status === 'completed') {
-      const body = {
-        is_follow_up: false,
-        ...(completionExtras && typeof completionExtras === 'object' && !Array.isArray(completionExtras)
-          ? completionExtras
-          : {}),
-      };
-      const cur = snapshot?.current;
-      if (!cur || !sameTokenId(cur.id, tokenId)) {
+      if (status === 'completed') {
+        const body = {
+          is_follow_up: false,
+          ...(completionExtras && typeof completionExtras === 'object' && !Array.isArray(completionExtras)
+            ? completionExtras
+            : {}),
+        };
+        const cur = snapshot?.current;
+        const rowEarly = tokens.find((r) => sameTokenId(r.id, tokenId));
+        const stEarly = String(rowEarly?.status ?? '').toLowerCase();
+        const curMatch = cur && sameTokenId(cur.id, tokenId);
+
+        if (stEarly === 'completed') {
+          return;
+        }
+        if (!curMatch) {
+          if (!rowEarly) {
+            afterMutationSync();
+            return;
+          }
+          if (stEarly !== 'in_consultation') {
+            toast.message('End consultation is only available when the visit is in consultation.');
+            return;
+          }
+        }
+
+        pendingActionsRef.current.add(tid);
+
+        if (!cur || !sameTokenId(cur.id, tokenId)) {
+          setConsultEndBusy(true);
+          try {
+            await patchTokenStatus(tokenId, status, body);
+            schedulePendingUnlock(tid);
+            window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+            afterMutationSync();
+          } catch (err) {
+            if (isBenignQueueCompleteDuplicateError(err)) {
+              clearPendingUnlock(tid);
+              pendingActionsRef.current.delete(tid);
+              window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+              afterMutationSync();
+            } else {
+              clearPendingUnlock(tid);
+              pendingActionsRef.current.delete(tid);
+              if (rethrowError) throw err;
+              toast.error(getApiErrorDetail(err, 'Action failed'));
+            }
+          } finally {
+            setConsultEndBusy(false);
+          }
+          return;
+        }
+
+        const prevTokens = tokens.map((t) => ({ ...t }));
+        const prevSnapshot = cloneDoctorSnapshot(snapshot);
+        const nextTokens = tokens.map((t) =>
+          sameTokenId(t.id, tokenId) ? { ...t, status: 'completed' } : t,
+        );
+        setTokens(nextTokens);
+        setSnapshot((s) => {
+          if (!s) return s;
+          return {
+            ...s,
+            current: null,
+            next_in_line: pickNextInLineFromTokens(nextTokens, [tokenId]),
+          };
+        });
         setConsultEndBusy(true);
         try {
           await patchTokenStatus(tokenId, status, body);
+          schedulePendingUnlock(tid);
           window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-          void reloadQueue();
+          afterMutationSync();
         } catch (err) {
-          if (rethrowError) throw err;
-          toast.error(getApiErrorDetail(err, 'Action failed'));
+          if (isBenignQueueCompleteDuplicateError(err)) {
+            clearPendingUnlock(tid);
+            pendingActionsRef.current.delete(tid);
+            window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+            afterMutationSync();
+          } else {
+            clearPendingUnlock(tid);
+            pendingActionsRef.current.delete(tid);
+            setTokens(prevTokens);
+            setSnapshot(prevSnapshot);
+            if (rethrowError) throw err;
+            toast.error(getApiErrorDetail(err, 'Action failed'));
+          }
         } finally {
           setConsultEndBusy(false);
         }
         return;
       }
-      const prevTokens = tokens.map((t) => ({ ...t }));
-      const prevSnapshot = cloneDoctorSnapshot(snapshot);
-      const nextTokens = tokens.map((t) =>
-        sameTokenId(t.id, tokenId) ? { ...t, status: 'completed' } : t,
-      );
-      setTokens(nextTokens);
-      setSnapshot((s) => {
-        if (!s) return s;
-        return {
-          ...s,
-          current: null,
-          next_in_line: pickNextInLineFromTokens(nextTokens, [tokenId]),
-        };
-      });
-      setConsultEndBusy(true);
-      try {
-        await patchTokenStatus(tokenId, status, body);
-        window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-          void reloadQueue();
-      } catch (err) {
-        setTokens(prevTokens);
-        setSnapshot(prevSnapshot);
-        if (rethrowError) throw err;
-        toast.error(getApiErrorDetail(err, 'Action failed'));
-      } finally {
-        setConsultEndBusy(false);
-      }
-      return;
-    }
 
-    try {
-      await patchTokenStatus(tokenId, status);
-      window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-          void reloadQueue();
-    } catch (err) {
-      toast.error(
-        getApiErrorDetail(
-          err,
-          status === 'arrived'
-            ? 'Failed to mark arrival. Please check backend connection.'
-            : 'Action failed',
-        ),
-      );
+      pendingActionsRef.current.add(tid);
+      try {
+        await patchTokenStatus(tokenId, status);
+        schedulePendingUnlock(tid);
+        window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+        afterMutationSync();
+      } catch (err) {
+        clearPendingUnlock(tid);
+        pendingActionsRef.current.delete(tid);
+        toast.error(
+          getApiErrorDetail(
+            err,
+            status === 'arrived'
+              ? 'Failed to mark arrival. Please check backend connection.'
+              : 'Action failed',
+          ),
+        );
+      }
+    } finally {
+      processingIdsRef.current.delete(tid);
     }
   };
 
   const onReorder = async (tokenId) => {
+    const tid = String(tokenId);
+    if (processingIdsRef.current.has(tid)) return;
+    processingIdsRef.current.add(tid);
+    pendingActionsRef.current.add(tid);
+    const prevTokens = tokens.map((t) => ({ ...t }));
     try {
-      await reorderQueueToken(tokenId);
-          void reloadQueue();
+      const res = await reorderQueueToken(tokenId);
+      const nextTokens = prevTokens.map((t) =>
+        sameTokenId(t.id, tokenId) ? mergeReorderTokenRow(t, res) : t,
+      );
+      const dayKey = snapshot?.queue_date || queueDay;
+      const snap = buildDoctorSnapshotFromRpc(nextTokens, dayKey);
+      setTokens(nextTokens);
+      setSnapshot(snap);
+      writeDoctorDashboardNavCache({ doctorId, snapshot: snap, tokens: nextTokens });
+      schedulePendingUnlock(tid);
+      afterMutationSync();
       toast.success('Token shifted down');
     } catch (err) {
+      clearPendingUnlock(tid);
+      pendingActionsRef.current.delete(tid);
+      setTokens(prevTokens);
       toast.error(getApiErrorDetail(err, 'Could not shift token'));
+    } finally {
+      processingIdsRef.current.delete(tid);
     }
   };
 
   const onCancel = async (tokenId) => {
+    const tid = String(tokenId);
+    if (processingIdsRef.current.has(tid)) return;
     const ok = window.confirm('Cancel this token?');
     if (!ok) return;
+    processingIdsRef.current.add(tid);
+    pendingActionsRef.current.add(tid);
+    const prevTokens = tokens.map((t) => ({ ...t }));
+    const prevSnapshot = cloneDoctorSnapshot(snapshot);
+    const nextTokens = tokens.filter((t) => !sameTokenId(t.id, tokenId));
+    const dayKey = snapshot?.queue_date || queueDay;
+    const snap = buildDoctorSnapshotFromRpc(nextTokens, dayKey);
+    setTokens(nextTokens);
+    setSnapshot(snap);
+    writeDoctorDashboardNavCache({ doctorId, snapshot: snap, tokens: nextTokens });
     try {
       await deleteToken(tokenId);
+      schedulePendingUnlock(tid);
+      afterMutationSync();
       toast.success('Token cancelled');
-          void reloadQueue();
     } catch (err) {
+      clearPendingUnlock(tid);
+      pendingActionsRef.current.delete(tid);
+      setTokens(prevTokens);
+      setSnapshot(prevSnapshot);
       toast.error(getApiErrorDetail(err, 'Could not cancel token'));
+    } finally {
+      processingIdsRef.current.delete(tid);
     }
   };
 
