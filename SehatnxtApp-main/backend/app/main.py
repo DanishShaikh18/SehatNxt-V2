@@ -9,7 +9,7 @@ from fastapi import Depends, FastAPI, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import redis.exceptions as redis_exceptions
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 import uvicorn
@@ -106,6 +106,27 @@ async def redis_exception_handler(request: Request, exc: redis_exceptions.RedisE
             message="Auth/Session service temporarily unavailable (Redis).",
             error_code="REDIS_ERROR",
             detail=str(exc),
+        ),
+    )
+
+@app.exception_handler(DBAPIError)
+async def dbapi_exception_handler(request: Request, exc: DBAPIError):
+    if "ConnectionDoesNotExistError" in str(getattr(exc, "orig", exc)):
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content=error_response(
+                message="Database connection lost, please retry.",
+                error_code="DATABASE_CONNECTION_LOST",
+                detail=str(getattr(exc, "orig", exc)),
+            ),
+        )
+    logger.exception("DBAPI Error")
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content=error_response(
+            message="Database connection error. Check Supabase status.",
+            error_code="DATABASE_ERROR",
+            detail=str(getattr(exc, "orig", exc)),
         ),
     )
 

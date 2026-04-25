@@ -17,7 +17,10 @@ config = context.config
 settings = get_settings()
 
 # Override sqlalchemy.url with the value from .env / Settings
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+database_url = settings.DATABASE_URL
+if database_url.startswith("postgresql://"):
+    database_url = database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+config.set_main_option("sqlalchemy.url", database_url)
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
@@ -53,8 +56,9 @@ async def run_async_migrations() -> None:
         poolclass=pool.NullPool,
         connect_args={
             "prepared_statement_cache_size": 0,
-            "statement_cache_size": 0
+            "statement_cache_size": 0,
         },
+        pool_pre_ping=True,
     )
     
     async with connectable.connect() as connection:
