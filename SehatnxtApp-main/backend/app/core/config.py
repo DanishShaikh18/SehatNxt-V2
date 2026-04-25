@@ -10,9 +10,9 @@ class Settings(BaseSettings):
     # Database (read from env DATABASE_URL; .env loaded from backend cwd)
     DATABASE_URL: str = "postgresql+asyncpg://sehatnxt:sehatnxt123@localhost:5432/sehatnxt"
 
-    # When True: use SQLAlchemy connection pool (good for direct Postgres).
-    # When False: NullPool + asyncpg statement cache off (required for many PgBouncer transaction-pooler setups).
-    DATABASE_POOL_ENABLED: bool = False
+    # When True: use SQLAlchemy connection pool (recommended for direct PostgreSQL, e.g. DigitalOcean).
+    # Set False only when using transaction-pooled PgBouncer endpoints that require NullPool behavior.
+    DATABASE_POOL_ENABLED: bool = True
 
     # Redis
     REDIS_URL: str = "redis://localhost:6379"

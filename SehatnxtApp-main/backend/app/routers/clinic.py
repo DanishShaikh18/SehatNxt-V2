@@ -163,37 +163,38 @@ async def clinic_queue_stream(
     qd = queue_date or now_ist().date()
 
     async def event_generator():
+        # Resolve once; do not run auth query on every stream tick.
+        async with async_session_factory() as auth_db:
+            actor = await get_user_from_access_token_string(auth_db, access_token)
+        if actor is None:
+            yield f"event: stream_error\ndata: {json.dumps({'message': 'Unauthorized'})}\n\n"
+            return
+
         try:
             while True:
                 if await request.is_disconnected():
                     break
                 try:
+                    # New session per tick; connection returns to pool before sleep.
                     async with async_session_factory() as db:
-                        try:
-                            actor = await get_user_from_access_token_string(db, access_token)
-                            if actor is None:
-                                yield f"event: stream_error\ndata: {json.dumps({'message': 'Unauthorized'})}\n\n"
-                                return
-                            bundle = await queue_service.get_clinic_queue_page_bundle(
-                                db, actor, clinic_id, qd, follow_up_only
+                        bundle = await queue_service.get_clinic_queue_page_bundle(
+                            db, actor, clinic_id, qd, follow_up_only
+                        )
+                        appointments_today = (
+                            await appointment_service.count_non_cancelled_for_clinic_on_date(
+                                db, clinic_id, qd
                             )
-                            appointments_today = (
-                                await appointment_service.count_non_cancelled_for_clinic_on_date(
-                                    db, clinic_id, qd
-                                )
-                            )
-                            stats_out = {**bundle["stats"], "appointments_today": appointments_today}
-                            payload = {
-                                "stats": stats_out,
-                                "live": bundle["live"],
-                                "completed": bundle["completed"],
-                            }
-                            yield f"data: {json.dumps(payload, default=str)}\n\n"
-                            await db.commit()
-                        except Exception:
-                            await db.rollback()
-                            logger.exception("queue/stream tick failed")
-                            yield f"event: stream_error\ndata: {json.dumps({'message': 'stream_tick_failed'})}\n\n"
+                        )
+                        stats_out = {**bundle["stats"], "appointments_today": appointments_today}
+                        payload = {
+                            "stats": stats_out,
+                            "live": bundle["live"],
+                            "completed": bundle["completed"],
+                        }
+                    yield f"data: {json.dumps(payload, default=str)}\n\n"
+                except Exception:
+                    logger.exception("queue/stream tick failed")
+                    yield f"event: stream_error\ndata: {json.dumps({'message': 'stream_tick_failed'})}\n\n"
                 except asyncio.CancelledError:
                     raise
                 await asyncio.sleep(interval_sec)

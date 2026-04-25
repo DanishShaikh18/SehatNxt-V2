@@ -10,17 +10,21 @@ from sqlalchemy.pool import NullPool
 from app.core.config import get_settings
 
 settings = get_settings()
+database_url = settings.DATABASE_URL
+if database_url.startswith("postgresql://"):
+    database_url = database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
 
 if settings.DATABASE_POOL_ENABLED:
     # Direct PostgreSQL (or session-mode pooler): reuse connections for lower latency.
     engine = create_async_engine(
-        settings.DATABASE_URL,
+        database_url,
         echo=False,
         future=True,
         pool_size=10,
         max_overflow=20,
         pool_pre_ping=True,
         pool_recycle=300,
+        pool_timeout=30,
     )
 else:
     # Supabase transaction pooler (PgBouncer :6543) + asyncpg:
@@ -30,7 +34,7 @@ else:
     # 4) NullPool — no long-lived pooled connections behind transaction-mode PgBouncer
     # See: sqlalchemy/dialects/postgresql/asyncpg.py (Prepared Statement Cache + PGBouncer sections)
     engine = create_async_engine(
-        settings.DATABASE_URL,
+        database_url,
         echo=False,
         future=True,
         connect_args={
