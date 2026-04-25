@@ -55,6 +55,9 @@ export function useQueueStream(clinicId, { queueDate, followUpOnly }) {
 
     const closeEs = () => {
       if (esRef.current) {
+        if (esRef.current.__streamErrorHandler) {
+          esRef.current.removeEventListener('stream_error', esRef.current.__streamErrorHandler);
+        }
         esRef.current.close();
         esRef.current = null;
       }
@@ -112,7 +115,7 @@ export function useQueueStream(clinicId, { queueDate, followUpOnly }) {
         }
       };
 
-      es.addEventListener('stream_error', (ev) => {
+      const onStreamError = (ev) => {
         if (stoppedRef.current) return;
         try {
           const parsed = JSON.parse(ev.data || '{}');
@@ -126,7 +129,9 @@ export function useQueueStream(clinicId, { queueDate, followUpOnly }) {
         } catch {
           /* ignore */
         }
-      });
+      };
+      es.addEventListener('stream_error', onStreamError);
+      es.__streamErrorHandler = onStreamError;
 
       es.onerror = () => {
         if (stoppedRef.current) return;

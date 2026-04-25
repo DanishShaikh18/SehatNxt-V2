@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { toast } from 'sonner';
 import { RefreshCw, UserPlus, Phone } from 'lucide-react';
+import { List } from 'react-window';
 import { getAccessToken } from '@/services/api';
 import { useClinicData } from '@/context/GlobalDataContext';
 import {
@@ -68,6 +69,33 @@ function pickNextInLineFromTokens(ts, excludeIds) {
 /** Debounce WS bursts so we don't stack overlapping fetches (keep low for fast patient ↔ doctor sync). */
 const WS_REFRESH_DEBOUNCE_MS = 200;
 
+function ActiveQueueRow({ index, style, items, onReorder }) {
+  const t = items[index];
+  return (
+    <li style={style} className="flex flex-wrap items-center justify-between gap-3 py-3">
+      <div>
+        <span className="text-lg font-bold text-blue-600">#{t.token_number}</span>{' '}
+        <span className="font-semibold text-slate-900">{t.patient_name}</span>
+        <span className="ml-2 rounded-md bg-slate-100 px-2 py-0.5 text-xs font-semibold uppercase text-slate-600">
+          {t.status}
+        </span>
+      </div>
+      <div className="flex items-center gap-2">
+        <span className="font-mono text-sm text-slate-600">{t.patient_phone}</span>
+        {(t.status === 'waiting' || t.status === 'arrived') && (
+          <button
+            type="button"
+            onClick={() => onReorder(t.id)}
+            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700"
+          >
+            Shift +2
+          </button>
+        )}
+      </div>
+    </li>
+  );
+}
+
 export default function DoctorDashboard() {
   const { currentUser, profileLoading: clinicProfileLoading } = useClinicData();
   const boot = useMemo(() => readDoctorDashboardNavCache(), []);
@@ -119,13 +147,14 @@ export default function DoctorDashboard() {
     if (!getAccessToken() || !doctorId) return;
     setRestLoading(true);
     try {
-      const todaySnap = await fetchMyQueueToday();
+      const [todaySnap, q] = await Promise.all([
+        fetchMyQueueToday(),
+        fetchDoctorQueueForDate('me', queueDay),
+      ]);
       if (todaySnap != null) {
         lastSnapshotRef.current = todaySnap;
         setSnapshot(todaySnap);
       }
-      const day = todaySnap?.queue_date || lastSnapshotRef.current?.queue_date || queueDay;
-      const q = await fetchDoctorQueueForDate('me', day);
       const nextTokens = q != null && Array.isArray(q) ? q : [];
       setTokens(nextTokens);
       writeDoctorDashboardNavCache({
@@ -682,31 +711,43 @@ export default function DoctorDashboard() {
             {activeWaiting.length === 0 ? (
               <p className="mt-4 text-sm text-slate-500">No patients in queue.</p>
             ) : (
-              <ul className="mt-4 divide-y divide-slate-100">
-                {activeWaiting.map((t) => (
-                  <li key={t.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
-                    <div>
-                      <span className="text-lg font-bold text-blue-600">#{t.token_number}</span>{' '}
-                      <span className="font-semibold text-slate-900">{t.patient_name}</span>
-                      <span className="ml-2 rounded-md bg-slate-100 px-2 py-0.5 text-xs font-semibold uppercase text-slate-600">
-                        {t.status}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-sm text-slate-600">{t.patient_phone}</span>
-                      {(t.status === 'waiting' || t.status === 'arrived') && (
-                        <button
-                          type="button"
-                          onClick={() => onReorder(t.id)}
-                          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700"
-                        >
-                          Shift +2
-                        </button>
-                      )}
-                    </div>
-                  </li>
-                ))}
-              </ul>
+              activeWaiting.length > 20 ? (
+                <div className="mt-4">
+                  <List
+                    rowComponent={ActiveQueueRow}
+                    rowCount={activeWaiting.length}
+                    rowHeight={72}
+                    rowProps={{ items: activeWaiting, onReorder }}
+                    style={{ height: 432 }}
+                  />
+                </div>
+              ) : (
+                <ul className="mt-4 divide-y divide-slate-100">
+                  {activeWaiting.map((t) => (
+                    <li key={t.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                      <div>
+                        <span className="text-lg font-bold text-blue-600">#{t.token_number}</span>{' '}
+                        <span className="font-semibold text-slate-900">{t.patient_name}</span>
+                        <span className="ml-2 rounded-md bg-slate-100 px-2 py-0.5 text-xs font-semibold uppercase text-slate-600">
+                          {t.status}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-sm text-slate-600">{t.patient_phone}</span>
+                        {(t.status === 'waiting' || t.status === 'arrived') && (
+                          <button
+                            type="button"
+                            onClick={() => onReorder(t.id)}
+                            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700"
+                          >
+                            Shift +2
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )
             )}
           </section>
         </>

@@ -1,5 +1,6 @@
 "use client";
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { List } from 'react-window';
 import { fetchAvailableSlots } from '@/services/clinicApi';
 import { slotHasServerBreakFlag } from '@/lib/slotScheduledBreaks';
 import { getApiErrorDetail } from '@/lib/apiError';
@@ -59,7 +60,7 @@ function SlotGridSkeleton() {
  * - Prefetches today + next 6 calendar days (parallel) when doctor + clinic are known.
  * - Optional `slotCacheRef` (parent-owned plain object) uses keys `doctorId_date` for cross-screen warm cache.
  */
-export default function QueueSlotBoard({
+function QueueSlotBoard({
   doctorId,
   queueDate,
   selectedSlotId,
@@ -240,71 +241,151 @@ export default function QueueSlotBoard({
             <h3 className="mb-3 border-b border-slate-100 pb-2 text-sm font-black tracking-wide text-slate-700">
               {period}
             </h3>
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-              {slots.map((s) => {
-                const inBreak = slotHasServerBreakFlag(s);
-                const free = !inBreak && (s.available ?? 0) > 0;
-                const selected = selectedSlotId != null && String(selectedSlotId) === String(s.id);
-                return (
-                  <button
-                    key={s.id}
-                    type="button"
-                    disabled={inBreak || !free}
-                    onClick={() => {
-                      if (!free || inBreak) return;
-                      onPickAvailable?.({ type: 'walkin', slot: s });
-                    }}
-                    className={`rounded-2xl border px-3 py-3 text-left text-sm font-semibold transition-all ${
-                      inBreak
-                        ? 'cursor-default border-amber-200 bg-amber-50 text-amber-900 ring-1 ring-amber-100'
-                        : selected
-                          ? 'border-[#2563eb] bg-[#2563eb] text-white shadow-md ring-2 ring-blue-200'
-                          : free
-                            ? 'border-slate-200 bg-slate-50 text-slate-900 hover:border-blue-300 hover:bg-white'
-                            : 'cursor-not-allowed border-slate-500 bg-slate-600 text-slate-100 opacity-95'
-                    }`}
-                  >
-                    <div>
-                      {formatTime12(s.start_time)}
-                      {s.end_time ? (
-                        <span
-                          className={`font-normal ${
+            {slots.length > 20 ? (
+              <List
+                rowComponent={({
+                  index,
+                  style,
+                  slots: rowSlots,
+                  selectedSlotId: rowSelectedSlotId,
+                  onPickAvailable: onRowPickAvailable,
+                }) => {
+                  const s = rowSlots[index];
+                  const inBreak = slotHasServerBreakFlag(s);
+                  const free = !inBreak && (s.available ?? 0) > 0;
+                  const selected = rowSelectedSlotId != null && String(rowSelectedSlotId) === String(s.id);
+                  return (
+                    <div style={style} className="px-0.5 py-1">
+                      <button
+                        key={s.id}
+                        type="button"
+                        disabled={inBreak || !free}
+                        onClick={() => {
+                          if (!free || inBreak) return;
+                          onRowPickAvailable?.({ type: 'walkin', slot: s });
+                        }}
+                        className={`w-full rounded-2xl border px-3 py-3 text-left text-sm font-semibold transition-all ${
+                          inBreak
+                            ? 'cursor-default border-amber-200 bg-amber-50 text-amber-900 ring-1 ring-amber-100'
+                            : selected
+                              ? 'border-[#2563eb] bg-[#2563eb] text-white shadow-md ring-2 ring-blue-200'
+                              : free
+                                ? 'border-slate-200 bg-slate-50 text-slate-900 hover:border-blue-300 hover:bg-white'
+                                : 'cursor-not-allowed border-slate-500 bg-slate-600 text-slate-100 opacity-95'
+                        }`}
+                      >
+                        <div>
+                          {formatTime12(s.start_time)}
+                          {s.end_time ? (
+                            <span
+                              className={`font-normal ${
+                                inBreak
+                                  ? 'text-amber-800/90'
+                                  : selected
+                                    ? 'text-blue-100'
+                                    : free
+                                      ? 'text-slate-600'
+                                      : 'text-slate-300'
+                              }`}
+                            >
+                              {' '}
+                              – {formatTime12(s.end_time)}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div
+                          className={`mt-1 text-[10px] font-medium ${
                             inBreak
-                              ? 'text-amber-800/90'
+                              ? 'font-bold uppercase tracking-wide text-amber-800'
                               : selected
                                 ? 'text-blue-100'
                                 : free
-                                  ? 'text-slate-600'
+                                  ? 'text-slate-500'
                                   : 'text-slate-300'
                           }`}
                         >
-                          {' '}
-                          – {formatTime12(s.end_time)}
-                        </span>
-                      ) : null}
+                          {inBreak
+                            ? 'Break'
+                            : `${s.slot_duration != null ? `${s.slot_duration} min · ` : ''}${free ? `${s.available} left` : 'Booked'}`}
+                        </div>
+                      </button>
                     </div>
-                    <div
-                      className={`mt-1 text-[10px] font-medium ${
+                  );
+                }}
+                rowCount={slots.length}
+                rowHeight={72}
+                rowProps={{ slots, selectedSlotId, onPickAvailable }}
+                style={{ height: 360 }}
+              />
+            ) : (
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                {slots.map((s) => {
+                  const inBreak = slotHasServerBreakFlag(s);
+                  const free = !inBreak && (s.available ?? 0) > 0;
+                  const selected = selectedSlotId != null && String(selectedSlotId) === String(s.id);
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      disabled={inBreak || !free}
+                      onClick={() => {
+                        if (!free || inBreak) return;
+                        onPickAvailable?.({ type: 'walkin', slot: s });
+                      }}
+                      className={`rounded-2xl border px-3 py-3 text-left text-sm font-semibold transition-all ${
                         inBreak
-                          ? 'font-bold uppercase tracking-wide text-amber-800'
+                          ? 'cursor-default border-amber-200 bg-amber-50 text-amber-900 ring-1 ring-amber-100'
                           : selected
-                            ? 'text-blue-100'
+                            ? 'border-[#2563eb] bg-[#2563eb] text-white shadow-md ring-2 ring-blue-200'
                             : free
-                              ? 'text-slate-500'
-                              : 'text-slate-300'
+                              ? 'border-slate-200 bg-slate-50 text-slate-900 hover:border-blue-300 hover:bg-white'
+                              : 'cursor-not-allowed border-slate-500 bg-slate-600 text-slate-100 opacity-95'
                       }`}
                     >
-                      {inBreak
-                        ? 'Break'
-                        : `${s.slot_duration != null ? `${s.slot_duration} min · ` : ''}${free ? `${s.available} left` : 'Booked'}`}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+                      <div>
+                        {formatTime12(s.start_time)}
+                        {s.end_time ? (
+                          <span
+                            className={`font-normal ${
+                              inBreak
+                                ? 'text-amber-800/90'
+                                : selected
+                                  ? 'text-blue-100'
+                                  : free
+                                    ? 'text-slate-600'
+                                    : 'text-slate-300'
+                            }`}
+                          >
+                            {' '}
+                            – {formatTime12(s.end_time)}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div
+                        className={`mt-1 text-[10px] font-medium ${
+                          inBreak
+                            ? 'font-bold uppercase tracking-wide text-amber-800'
+                            : selected
+                              ? 'text-blue-100'
+                              : free
+                                ? 'text-slate-500'
+                                : 'text-slate-300'
+                        }`}
+                      >
+                        {inBreak
+                          ? 'Break'
+                          : `${s.slot_duration != null ? `${s.slot_duration} min · ` : ''}${free ? `${s.available} left` : 'Booked'}`}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         );
       })}
     </div>
   );
 }
+
+export default React.memo(QueueSlotBoard);

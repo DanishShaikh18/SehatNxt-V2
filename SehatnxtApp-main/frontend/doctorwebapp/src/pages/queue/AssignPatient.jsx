@@ -12,7 +12,13 @@ import {
 import { toast } from 'sonner';
 import { getAccessToken } from '@/services/api';
 import { resolveClinicId, readPersistedClinicIdFromStorage } from '@/services/userProfile';
-import { mergePageNavCache, readPageNavCache, pageNavKeys } from '@/lib/pageNavCache';
+import {
+  mergePageNavCache,
+  readPageNavCache,
+  writePageNavCache,
+  invalidatePageNavCache,
+  pageNavKeys,
+} from '@/lib/pageNavCache';
 import { postWalkIn, fetchAvailableSlots } from '@/services/clinicApi';
 import { useClinicData } from '@/context/GlobalDataContext';
 import { todayLocalYyyyMmDd, isUuidString } from '@/lib/dateLocal';
@@ -143,6 +149,9 @@ export default function AssignPatient() {
   }, [me, ctxClinicId]);
 
   const doctorListNavKey = clinicId ? pageNavKeys.queueClinicDoctorLists(clinicId) : null;
+  const assignDraftNavKey = clinicId ? pageNavKeys.assignPatientDraft(clinicId) : null;
+  const draftHydratedRef = useRef(false);
+  const prevDoctorIdRef = useRef('');
 
   const presetDoctorId = searchParams.get('doctorId') ?? '';
   const [doctorOptions, setDoctorOptions] = useState([]);
@@ -295,8 +304,18 @@ export default function AssignPatient() {
   }, [selectedDoctorId, clinicId, prefetchWeekSlots]);
 
   useEffect(() => {
-    if (!isUuidString(selectedDoctorId)) return;
-    setSelectedDateIdx(0);
+    if (!isUuidString(selectedDoctorId)) {
+      prevDoctorIdRef.current = selectedDoctorId;
+      return;
+    }
+    if (!draftHydratedRef.current) {
+      prevDoctorIdRef.current = selectedDoctorId;
+      return;
+    }
+    if (prevDoctorIdRef.current && prevDoctorIdRef.current !== selectedDoctorId) {
+      setSelectedDateIdx(0);
+    }
+    prevDoctorIdRef.current = selectedDoctorId;
   }, [selectedDoctorId]);
 
   const selectedDoctor = useMemo(
@@ -331,6 +350,69 @@ export default function AssignPatient() {
   const [patientNotes, setPatientNotes] = useState('');
 
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    draftHydratedRef.current = false;
+    prevDoctorIdRef.current = '';
+  }, [assignDraftNavKey]);
+
+  useEffect(() => {
+    if (!assignDraftNavKey || draftHydratedRef.current) return;
+    const snap = readPageNavCache(assignDraftNavKey);
+    if (!snap) {
+      draftHydratedRef.current = true;
+      return;
+    }
+    if (isUuidString(snap.selectedDoctorId)) setSelectedDoctorId(String(snap.selectedDoctorId));
+    if (typeof snap.selectedDateIdx === 'number' && snap.selectedDateIdx >= 0 && snap.selectedDateIdx < dates.length) {
+      setSelectedDateIdx(snap.selectedDateIdx);
+    }
+    if (snap.dateScope === 'today' || snap.dateScope === 'week') {
+      setDateScope(snap.dateScope);
+    }
+    if (typeof snap.patientName === 'string') setPatientName(snap.patientName);
+    if (typeof snap.patientPhone === 'string') setPatientPhone(snap.patientPhone);
+    if (typeof snap.patientNotes === 'string') setPatientNotes(snap.patientNotes);
+    if (snap.selectedSlotId != null) setSelectedSlotId(snap.selectedSlotId);
+    if (snap.selectedSlotTime != null) setSelectedSlotTime(snap.selectedSlotTime);
+    if (typeof snap.selectedSlotDuration === 'number' && Number.isFinite(snap.selectedSlotDuration) && snap.selectedSlotDuration > 0) {
+      setSelectedSlotDuration(snap.selectedSlotDuration);
+    }
+    if (snap.warmSlots && typeof snap.warmSlots === 'object') {
+      for (const [k, grouped] of Object.entries(snap.warmSlots)) {
+        if (k && grouped && typeof grouped === 'object') {
+          slotCache.current[k] = grouped;
+        }
+      }
+    }
+    draftHydratedRef.current = true;
+  }, [assignDraftNavKey, dates.length]);
+
+  useEffect(() => {
+    if (!assignDraftNavKey) return;
+    writePageNavCache(assignDraftNavKey, {
+      selectedDoctorId,
+      selectedDateIdx,
+      dateScope,
+      selectedSlotId,
+      selectedSlotTime,
+      selectedSlotDuration,
+      patientName,
+      patientPhone,
+      patientNotes,
+    });
+  }, [
+    assignDraftNavKey,
+    selectedDoctorId,
+    selectedDateIdx,
+    dateScope,
+    selectedSlotId,
+    selectedSlotTime,
+    selectedSlotDuration,
+    patientName,
+    patientPhone,
+    patientNotes,
+  ]);
 
   const canSubmit =
     patientName.trim().length > 0 &&
@@ -370,6 +452,7 @@ export default function AssignPatient() {
         }),
       );
       toast.success(`${patientName.trim()} added to queue`);
+      if (assignDraftNavKey) invalidatePageNavCache(assignDraftNavKey);
       navigate('/dashboard/queue');
     } catch (err) {
       toast.error(getApiErrorDetail(err, 'Could not assign patient'));

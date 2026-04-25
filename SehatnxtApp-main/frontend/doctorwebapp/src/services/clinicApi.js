@@ -1,6 +1,8 @@
 import api from './api';
 import { applyBreakRowsToSlotsFlat } from '@/lib/slotScheduledBreaks';
 
+const clinicStatsInflight = new Map();
+
 /**
  * POST /api/v1/clinics/ — creator becomes clinic owner (Main Doctor).
  * Payload matches backend `ClinicCreateRequest`: name, address, phone, city, state, pincode.
@@ -81,8 +83,18 @@ export async function fetchClinicQueueDoctors(clinicId) {
 export async function fetchClinicStats(clinicId, queueDate, requestConfig = {}) {
   const params = {};
   if (queueDate) params.queue_date = queueDate;
-  const { data } = await api.get(`/api/v1/clinics/${clinicId}/stats`, { params, ...requestConfig });
-  return data || {};
+  const key = `${clinicId || ''}|${queueDate || ''}`;
+  if (!requestConfig?.signal && clinicStatsInflight.has(key)) {
+    return clinicStatsInflight.get(key);
+  }
+  const req = api
+    .get(`/api/v1/clinics/${clinicId}/stats`, { params, ...requestConfig })
+    .then(({ data }) => data || {})
+    .finally(() => {
+      clinicStatsInflight.delete(key);
+    });
+  if (!requestConfig?.signal) clinicStatsInflight.set(key, req);
+  return req;
 }
 
 /** GET /api/v1/clinics/{id}/queue/live */

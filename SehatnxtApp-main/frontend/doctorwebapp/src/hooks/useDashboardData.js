@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useEffect, useMemo } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { supabase } from '../lib/supabaseClient';
 
 const emptyData = () => ({
@@ -40,67 +41,33 @@ const REALTIME_REFETCH_DEBOUNCE_MS = 600;
  * Pass falsy doctorId to disable (no RPC, no channel).
  */
 export function useDashboardData(doctorId, date = new Date().toISOString().split('T')[0]) {
-  const [data, setData] = useState(() => emptyData());
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState(null);
-  const mountedRef = useRef(true);
+  const enabled = Boolean(doctorId && supabase);
+  const queryKey = useMemo(() => ['dashboard-data', doctorId || 'none', date], [doctorId, date]);
 
-  const fetchData = useCallback(
-    async (opts = {}) => {
-      const soft = opts.soft === true;
-      if (!doctorId || !supabase) {
-        const empty = emptyData();
-        setData(empty);
-        setError(null);
-        setLoading(false);
-        setRefreshing(false);
-        return empty;
-      }
-      if (soft) setRefreshing(true);
-      else setLoading(true);
-      setError(null);
-      let normalized = emptyData();
-      try {
-        const { data: result, error: rpcError } = await supabase.rpc('get_dashboard_data', {
-          p_doctor_id: doctorId,
-          p_date: date,
-        });
-        if (rpcError) throw rpcError;
-        normalized = normalizeRpcResult(result);
-        if (mountedRef.current) setData(normalized);
-      } catch (err) {
-        if (mountedRef.current) {
-          setError(err?.message || String(err));
-          setData(emptyData());
-        }
-        normalized = emptyData();
-      } finally {
-        if (mountedRef.current) {
-          if (soft) setRefreshing(false);
-          else setLoading(false);
-        }
-      }
-      return normalized;
+  const query = useQuery({
+    queryKey,
+    enabled,
+    staleTime: 30_000,
+    gcTime: 5 * 60_000,
+    queryFn: async () => {
+      const { data: result, error: rpcError } = await supabase.rpc('get_dashboard_data', {
+        p_doctor_id: doctorId,
+        p_date: date,
+      });
+      if (rpcError) throw rpcError;
+      return normalizeRpcResult(result);
     },
-    [doctorId, date],
-  );
+  });
 
   useEffect(() => {
-    mountedRef.current = true;
-    void fetchData({ soft: false });
-    if (!doctorId || !supabase) {
-      return () => {
-        mountedRef.current = false;
-      };
-    }
+    if (!enabled) return undefined;
     let channel;
     let debounceTimer = null;
     const scheduleSoftRefetch = () => {
       if (debounceTimer != null) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         debounceTimer = null;
-        void fetchData({ soft: true });
+        void query.refetch();
       }, REALTIME_REFETCH_DEBOUNCE_MS);
     };
     try {
@@ -123,22 +90,18 @@ export function useDashboardData(doctorId, date = new Date().toISOString().split
       channel = null;
     }
     return () => {
-      mountedRef.current = false;
       if (debounceTimer != null) clearTimeout(debounceTimer);
       if (channel && supabase) {
         Promise.resolve(supabase.removeChannel(channel)).catch(() => {});
       }
     };
-  }, [doctorId, date, fetchData]);
-
-  /** Stable identity — callers (e.g. QueueManagement refreshQueueData) must not get a new ref every render. */
-  const refetch = useCallback(() => fetchData({ soft: true }), [fetchData]);
+  }, [enabled, doctorId, date, query]);
 
   return {
-    data,
-    loading,
-    refreshing,
-    error,
-    refetch,
+    data: enabled ? query.data || emptyData() : emptyData(),
+    loading: enabled ? query.isLoading : false,
+    refreshing: enabled ? query.isFetching && !query.isLoading : false,
+    error: query.error ? query.error?.message || String(query.error) : null,
+    refetch: query.refetch,
   };
 }

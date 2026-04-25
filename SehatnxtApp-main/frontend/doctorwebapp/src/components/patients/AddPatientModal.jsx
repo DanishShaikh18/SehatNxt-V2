@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { ArrowLeft, X, UserPlus, Phone, Clipboard, Calendar, Stethoscope } from 'lucide-react';
@@ -13,6 +13,13 @@ import {
 } from '@/services/clinicApi';
 import { slotHasServerBreakFlag } from '@/lib/slotScheduledBreaks';
 import { getApiErrorDetail } from '@/lib/apiError';
+import { useClinicData } from '@/context/GlobalDataContext';
+import {
+  pageNavKeys,
+  readPageNavCache,
+  writePageNavCache,
+  invalidatePageNavCache,
+} from '@/lib/pageNavCache';
 
 function todayLocalYyyyMmDd() {
   const d = new Date();
@@ -34,6 +41,7 @@ function slotTimeLabel(s) {
 
 export default function AddPatientModal({ isOpen, onClose, selectedDoctor, initialDoctorId, variant = 'modal' }) {
   const navigate = useNavigate();
+  const { currentUser, clinicId: ctxClinicId, members } = useClinicData();
   const [patientType, setPatientType] = useState('new');
   const [selectedSlot, setSelectedSlot] = useState(null);
   const [name, setName] = useState('');
@@ -48,6 +56,7 @@ export default function AddPatientModal({ isOpen, onClose, selectedDoctor, initi
   const [submitting, setSubmitting] = useState(false);
   /** True when this doctor+today has any planned break (even if no slot row overlaps yet). */
   const [dayHasScheduledBreaks, setDayHasScheduledBreaks] = useState(false);
+  const draftHydratedRef = useRef(false);
 
   const inline = variant === 'inline';
 
@@ -57,12 +66,86 @@ export default function AddPatientModal({ isOpen, onClose, selectedDoctor, initi
     profile?.raw?.doctor_profile?.clinic_id ??
     profile?.raw?.receptionist_profile?.clinic_id ??
     null;
+  const draftNavKey = pageNavKeys.assignPatientDraft(clinicId ?? 'modal');
+
+  useEffect(() => {
+    draftHydratedRef.current = false;
+  }, [draftNavKey]);
+
+  useEffect(() => {
+    if (draftHydratedRef.current) return;
+    const snap = readPageNavCache(draftNavKey);
+    if (!snap) {
+      draftHydratedRef.current = true;
+      return;
+    }
+    if (typeof snap.patientType === 'string') setPatientType(snap.patientType);
+    if (typeof snap.patientName === 'string') setName(snap.patientName);
+    if (typeof snap.patientPhone === 'string') setPhone(snap.patientPhone);
+    if (typeof snap.patientNotes === 'string') setSymptoms(snap.patientNotes);
+    if (snap.selectedSlot && typeof snap.selectedSlot === 'object') setSelectedSlot(snap.selectedSlot);
+    draftHydratedRef.current = true;
+  }, [draftNavKey]);
+
+  useEffect(() => {
+    if (!draftHydratedRef.current) return;
+    writePageNavCache(draftNavKey, {
+      patientType,
+      patientName: name,
+      patientPhone: phone,
+      patientNotes: symptoms,
+      selectedSlot,
+    });
+  }, [draftNavKey, patientType, name, phone, symptoms, selectedSlot]);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       setLoadingMeta(true);
       try {
+        const roleFromCtx = String(currentUser?.role || '').toLowerCase();
+        const ownerFromCtx = Boolean(currentUser?.is_owner ?? currentUser?.raw?.doctor_profile?.is_clinic_owner);
+        const clinicFromCtx =
+          ctxClinicId ??
+          currentUser?.clinic_id ??
+          currentUser?.raw?.doctor_profile?.clinic_id ??
+          currentUser?.raw?.receptionist_profile?.clinic_id ??
+          null;
+
+        if (currentUser?.id) {
+          setProfile((prev) => prev ?? currentUser);
+          if (roleFromCtx === 'doctor' && !ownerFromCtx) {
+            const singleDoctor = [
+              {
+                id: currentUser.id,
+                name: currentUser.name || 'Me',
+                role: currentUser.raw?.doctor_profile?.specialization || 'Doctor',
+              },
+            ];
+            setDoctors(singleDoctor);
+            setDoctorId(String(currentUser.id));
+            setLoadingMeta(false);
+            return;
+          }
+          if ((ownerFromCtx || roleFromCtx === 'receptionist') && Array.isArray(members?.doctors) && members.doctors.length) {
+            const mapped = members.doctors.map((d) => ({
+              id: d.id,
+              name: d.name,
+              role: d.role || d.specialization || 'Doctor',
+            }));
+            setDoctors(mapped);
+            if (initialDoctorId && mapped.some((d) => String(d.id) === String(initialDoctorId))) {
+              setDoctorId(String(initialDoctorId));
+            } else if (mapped[0]) {
+              setDoctorId(String(mapped[0].id));
+            }
+            if (clinicFromCtx != null) {
+              setLoadingMeta(false);
+              return;
+            }
+          }
+        }
+
         const p = await fetchUserProfile();
         if (cancelled) return;
         setProfile(p);
@@ -119,7 +202,7 @@ export default function AddPatientModal({ isOpen, onClose, selectedDoctor, initi
     return () => {
       cancelled = true;
     };
-  }, [initialDoctorId]);
+  }, [initialDoctorId, currentUser, ctxClinicId, members]);
 
   useEffect(() => {
     if (!profile || !doctorId) return;
@@ -196,6 +279,7 @@ export default function AddPatientModal({ isOpen, onClose, selectedDoctor, initi
         slot_id: selectedSlot?.id || null,
       });
       toast.success('Patient assigned to queue');
+      invalidatePageNavCache(draftNavKey);
       if (inline) {
         navigate('/dashboard');
       } else {

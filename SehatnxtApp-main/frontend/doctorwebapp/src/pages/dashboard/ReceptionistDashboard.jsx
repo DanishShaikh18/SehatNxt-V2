@@ -5,8 +5,7 @@ import { toast } from 'sonner';
 import { getAccessToken } from '@/services/api';
 import { useClinicData } from '@/context/GlobalDataContext';
 import {
-  fetchClinicStats,
-  fetchClinicQueueLive,
+  fetchClinicQueueSnapshot,
   patchTokenStatus,
   reorderQueueToken,
   deleteToken,
@@ -113,10 +112,9 @@ export default function ReceptionistDashboard() {
       }
       setClinicId(cid);
       const day = queueDate;
-      const [stats, live] = await Promise.all([
-        fetchClinicStats(cid, day),
-        fetchClinicQueueLive(cid, { queueDate: day }),
-      ]);
+      const pack = await fetchClinicQueueSnapshot(cid, { queueDate: day });
+      const stats = pack?.stats || {};
+      const live = pack?.live || [];
       const nextMetrics = {
         total: stats?.total ?? 0,
         active: stats?.active ?? 0,

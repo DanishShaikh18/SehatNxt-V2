@@ -655,6 +655,27 @@ export default function QueueManagement() {
   const assignHref = isUuidString(filterDoctorId)
     ? `/dashboard/queue/assign?doctorId=${encodeURIComponent(filterDoctorId)}`
     : '/dashboard/queue/assign';
+  const assignDraftNavKey = clinicId ? pageNavKeys.assignPatientDraft(clinicId) : null;
+
+  const warmAssignSlots = useCallback(async () => {
+    if (!assignDraftNavKey || !clinicId || !isUuid(filterDoctorId)) return;
+    const iso = queueDate || todayIsoLocal();
+    const warmKey = `${filterDoctorId}_${iso}`;
+    const snap = readPageNavCache(assignDraftNavKey);
+    if (snap?.warmSlots && typeof snap.warmSlots === 'object' && snap.warmSlots[warmKey]) return;
+    try {
+      const res = await fetchAvailableSlots(filterDoctorId, iso, { clinicId });
+      const grouped = res?.grouped && typeof res.grouped === 'object' ? res.grouped : {};
+      mergePageNavCache(assignDraftNavKey, {
+        warmSlots: {
+          ...(snap?.warmSlots && typeof snap.warmSlots === 'object' ? snap.warmSlots : {}),
+          [warmKey]: grouped,
+        },
+      });
+    } catch {
+      /* best-effort warmup */
+    }
+  }, [assignDraftNavKey, clinicId, filterDoctorId, queueDate]);
 
   const total = queueStats?.total ?? 0;
   const active = queueStats?.active ?? 0;
@@ -955,6 +976,15 @@ export default function QueueManagement() {
           </Link>
           <Link
             to={assignHref}
+            onMouseEnter={() => {
+              void warmAssignSlots();
+            }}
+            onFocus={() => {
+              void warmAssignSlots();
+            }}
+            onTouchStart={() => {
+              void warmAssignSlots();
+            }}
             className="inline-flex items-center justify-center gap-2 rounded-2xl bg-[#2563eb] px-6 py-3 text-sm font-semibold text-white shadow-sm transition-all hover:bg-blue-700 active:scale-[0.99]"
           >
             <UserPlus size={18} strokeWidth={2} />
