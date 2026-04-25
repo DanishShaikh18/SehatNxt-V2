@@ -193,7 +193,8 @@ export const AuthProvider = ({ children }) => {
       }
       return data;
     } catch (err) {
-      alert(`Google Sign In failed: ${err.message || 'Unknown error'}`);
+      console.error('Google Sign In failed:', err?.message || 'Unknown error');
+      return null;
     }
   };
 
