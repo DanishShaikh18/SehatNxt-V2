@@ -4,7 +4,6 @@
 
 import api from './api';
 import { clearPendingRegistryCache } from '@/lib/adminRegistryCache';
-import { clearAllCache } from '@/utils/cache';
 
 export const PLATFORM_ADMIN = {
   email: 'admin@sehatnxt.com',
@@ -53,7 +52,6 @@ export async function adminLogin(email, password) {
 }
 
 export function adminLogout() {
-  clearAllCache();
   localStorage.removeItem(ADMIN_SESSION);
   localStorage.removeItem(ADMIN_TOKEN);
   localStorage.removeItem('admin_refresh_token');

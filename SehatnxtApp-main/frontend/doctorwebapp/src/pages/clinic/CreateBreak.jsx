@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Calendar, Loader2, Plus, Trash2 } from 'lucide-react';
+import { Calendar, Plus, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getAccessToken } from '@/services/api';
 import {
@@ -15,9 +15,7 @@ import {
   fetchClinicMembers,
   fetchClinicById,
   fetchAvailableSlots,
-  deleteScheduledBreak,
 } from '@/services/clinicApi';
-import { getCache, setCache } from '@/utils/cache';
 import { getApiErrorDetail, isConnectionFailure } from '@/lib/apiError';
 import { readPageNavCache, writePageNavCache, pageNavKeys } from '@/lib/pageNavCache';
 import { useUserRole } from '@/context/UserRoleContext';
@@ -63,12 +61,6 @@ function emptyBreakRange() {
   return { id: crypto.randomUUID(), startSlotId: '', endSlotId: '', reason: '' };
 }
 
-const BREAK_LIST_TTL_MS = 120_000;
-function breakListMemKey(clinicId, date, doctorId, useMembersList) {
-  const d = doctorId || '_';
-  return `scheduled_break_list:${clinicId}:${date}:${d}:${useMembersList ? 'm' : 'b'}`;
-}
-
 export default function CreateBreak() {
   const { role, isDoctor, isReceptionist, isClinicOwner } = useUserRole();
   const useMembersList = role === 'owner' || isClinicOwner;
@@ -84,7 +76,6 @@ export default function CreateBreak() {
   const [submitting, setSubmitting] = useState(false);
   const [listed, setListed] = useState([]);
   const [listLoading, setListLoading] = useState(false);
-  const [cancelingId, setCancelingId] = useState(null);
 
   const clinicId =
     me != null
@@ -214,21 +205,12 @@ export default function CreateBreak() {
         selectedDoctorId,
         useMembersList,
       );
-      const memKey = breakListMemKey(clinicId, selectedDate, selectedDoctorId, useMembersList);
       const background = mode === 'background';
       if (!background) {
-        const memHit = getCache(memKey);
-        if (Array.isArray(memHit)) {
-          setListed(memHit);
-          setListLoading(false);
-          void loadBreakList('background');
-          return;
-        }
         const snap = readPageNavCache(key);
         if (snap && Array.isArray(snap.listed)) {
           setListed(snap.listed);
           setListLoading(false);
-          setCache(memKey, snap.listed, BREAK_LIST_TTL_MS);
           void loadBreakList('background');
           return;
         }
@@ -243,7 +225,6 @@ export default function CreateBreak() {
         });
         const next = Array.isArray(rows) ? rows : [];
         setListed(next);
-        setCache(memKey, next, BREAK_LIST_TTL_MS);
         writePageNavCache(key, { listed: next });
       } catch (e) {
         if (!background) {
@@ -311,72 +292,20 @@ export default function CreateBreak() {
         reason: row.reason?.trim() || null,
       });
     }
-    const navKey = pageNavKeys.createBreakList(
-      clinicId,
-      selectedDate,
-      selectedDoctorId,
-      useMembersList,
-    );
-    const memKey = breakListMemKey(clinicId, selectedDate, selectedDoctorId, useMembersList);
-    const tempRows = payloadSlots.map((slot, i) => ({
-      id: `temp-${Date.now()}-${i}`,
-      clinic_id: String(clinicId),
-      doctor_id: String(selectedDoctorId),
-      break_date: selectedDate,
-      start_time: slot.start_time,
-      end_time: slot.end_time,
-      reason: slot.reason,
-    }));
-    const prevListed = structuredClone(listed);
-    setListed((L) => [...tempRows, ...L]);
     setSubmitting(true);
     try {
-      const created = await createScheduledBreaks(clinicId, {
+      await createScheduledBreaks(clinicId, {
         doctor_id: selectedDoctorId,
         break_date: selectedDate,
         slots: payloadSlots,
       });
-      const createdArr = Array.isArray(created) ? created : [];
-      setListed((L) => {
-        const rest = L.filter((x) => !String(x.id).startsWith('temp-'));
-        const merged = [...createdArr, ...rest];
-        setCache(memKey, merged, BREAK_LIST_TTL_MS);
-        writePageNavCache(navKey, { listed: merged });
-        return merged;
-      });
       toast.success('Breaks saved');
       setBreakRanges([emptyBreakRange()]);
+      void loadBreakList('background');
     } catch (err) {
-      setListed(prevListed);
       toast.error(getApiErrorDetail(err, 'Could not save breaks'));
     } finally {
       setSubmitting(false);
-    }
-  };
-
-  const onCancelBreak = async (b) => {
-    if (!clinicId || String(b.id).startsWith('temp-')) return;
-    const navKey = pageNavKeys.createBreakList(
-      clinicId,
-      selectedDate,
-      selectedDoctorId,
-      useMembersList,
-    );
-    const memKey = breakListMemKey(clinicId, selectedDate, selectedDoctorId, useMembersList);
-    const prev = structuredClone(listed);
-    setListed((L) => L.filter((x) => x.id !== b.id));
-    setCancelingId(b.id);
-    try {
-      await deleteScheduledBreak(clinicId, b.id);
-      const next = prev.filter((x) => x.id !== b.id);
-      setCache(memKey, next, BREAK_LIST_TTL_MS);
-      writePageNavCache(navKey, { listed: next });
-      toast.success('Break removed');
-    } catch (err) {
-      setListed(prev);
-      toast.error(getApiErrorDetail(err, 'Could not remove break'));
-    } finally {
-      setCancelingId(null);
     }
   };
 
@@ -615,33 +544,16 @@ export default function CreateBreak() {
               {listed.map((b) => (
                 <li
                   key={b.id}
-                  className="flex flex-col gap-2 rounded-xl border border-slate-100 bg-slate-50 px-4 py-3 text-sm sm:flex-row sm:items-center sm:justify-between"
+                  className="flex flex-col gap-1 rounded-xl border border-slate-100 bg-slate-50 px-4 py-3 text-sm sm:flex-row sm:items-center sm:justify-between"
                 >
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <span className="font-semibold text-slate-900">
-                      {b.start_time} – {b.end_time}{' '}
-                      <span className="text-xs font-normal text-slate-500">(wall time)</span>
-                    </span>
-                    {b.reason ? (
-                      <span className="block text-slate-600">{b.reason}</span>
-                    ) : (
-                      <span className="block text-slate-400">No reason</span>
-                    )}
-                  </div>
-                  {!String(b.id).startsWith('temp-') && (
-                    <button
-                      type="button"
-                      disabled={cancelingId === b.id}
-                      onClick={() => void onCancelBreak(b)}
-                      className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-white px-3 py-2 text-xs font-bold text-rose-700 shadow-sm hover:bg-rose-50 disabled:opacity-50"
-                    >
-                      {cancelingId === b.id ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                      ) : (
-                        <Trash2 className="h-3.5 w-3.5" strokeWidth={2} />
-                      )}
-                      Remove
-                    </button>
+                  <span className="font-semibold text-slate-900">
+                    {b.start_time} – {b.end_time}{' '}
+                    <span className="text-xs font-normal text-slate-500">(wall time)</span>
+                  </span>
+                  {b.reason ? (
+                    <span className="text-slate-600">{b.reason}</span>
+                  ) : (
+                    <span className="text-slate-400">No reason</span>
                   )}
                 </li>
               ))}

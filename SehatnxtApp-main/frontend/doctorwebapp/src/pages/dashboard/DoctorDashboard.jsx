@@ -3,9 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { toast } from 'sonner';
 import { RefreshCw, UserPlus, Phone } from 'lucide-react';
-import { List } from 'react-window';
 import { getAccessToken } from '@/services/api';
-import { useClinicData } from '@/context/GlobalDataContext';
+import { fetchUserProfile } from '@/services/userProfile';
 import {
   fetchMyQueueToday,
   fetchDoctorQueueForDate,
@@ -14,8 +13,7 @@ import {
   deleteToken,
 } from '@/services/clinicApi';
 import { isSupabaseConfigured } from '@/lib/supabaseClient';
-import { getApiErrorDetail, isBenignQueueCompleteDuplicateError } from '@/lib/apiError';
-import { mergeLiveRowsWithPending, mergeReorderTokenRow } from '@/lib/queueTokenMerge';
+import { getApiErrorDetail } from '@/lib/apiError';
 import {
   readDoctorDashboardNavCache,
   writeDoctorDashboardNavCache,
@@ -69,35 +67,7 @@ function pickNextInLineFromTokens(ts, excludeIds) {
 /** Debounce WS bursts so we don't stack overlapping fetches (keep low for fast patient ↔ doctor sync). */
 const WS_REFRESH_DEBOUNCE_MS = 200;
 
-function ActiveQueueRow({ index, style, items, onReorder }) {
-  const t = items[index];
-  return (
-    <li style={style} className="flex flex-wrap items-center justify-between gap-3 py-3">
-      <div>
-        <span className="text-lg font-bold text-blue-600">#{t.token_number}</span>{' '}
-        <span className="font-semibold text-slate-900">{t.patient_name}</span>
-        <span className="ml-2 rounded-md bg-slate-100 px-2 py-0.5 text-xs font-semibold uppercase text-slate-600">
-          {t.status}
-        </span>
-      </div>
-      <div className="flex items-center gap-2">
-        <span className="font-mono text-sm text-slate-600">{t.patient_phone}</span>
-        {(t.status === 'waiting' || t.status === 'arrived') && (
-          <button
-            type="button"
-            onClick={() => onReorder(t.id)}
-            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700"
-          >
-            Shift +2
-          </button>
-        )}
-      </div>
-    </li>
-  );
-}
-
 export default function DoctorDashboard() {
-  const { currentUser, profileLoading: clinicProfileLoading } = useClinicData();
   const boot = useMemo(() => readDoctorDashboardNavCache(), []);
   const [doctorId, setDoctorId] = useState(() => boot?.doctorId ?? null);
   const [profileLoading, setProfileLoading] = useState(() => !boot?.doctorId);
@@ -106,38 +76,11 @@ export default function DoctorDashboard() {
   const [consultEndBusy, setConsultEndBusy] = useState(false);
   const [restLoading, setRestLoading] = useState(false);
   const lastSnapshotRef = useRef(null);
-  const tokensRef = useRef(tokens);
-  tokensRef.current = tokens;
-  const pendingActionsRef = useRef(new Set());
-  const pendingUnlockTimersRef = useRef(new Map());
-  const processingIdsRef = useRef(new Set());
 
   const wsDebounceRef = useRef(null);
   const queueDay = useMemo(() => todayIso(), []);
 
   const { data, loading: dashLoading, refreshing, error, refetch } = useDashboardData(doctorId, queueDay);
-
-  const clearPendingUnlock = useCallback((tokenId) => {
-    const id = String(tokenId);
-    const t = pendingUnlockTimersRef.current.get(id);
-    if (t != null) {
-      clearTimeout(t);
-      pendingUnlockTimersRef.current.delete(id);
-    }
-  }, []);
-
-  const schedulePendingUnlock = useCallback(
-    (tokenId) => {
-      const id = String(tokenId);
-      clearPendingUnlock(id);
-      const t = setTimeout(() => {
-        pendingUnlockTimersRef.current.delete(id);
-        pendingActionsRef.current.delete(id);
-      }, 3000);
-      pendingUnlockTimersRef.current.set(id, t);
-    },
-    [clearPendingUnlock],
-  );
 
   const reloadQueue = useCallback(async () => {
     if (isSupabaseConfigured) {
@@ -147,14 +90,13 @@ export default function DoctorDashboard() {
     if (!getAccessToken() || !doctorId) return;
     setRestLoading(true);
     try {
-      const [todaySnap, q] = await Promise.all([
-        fetchMyQueueToday(),
-        fetchDoctorQueueForDate('me', queueDay),
-      ]);
+      const todaySnap = await fetchMyQueueToday();
       if (todaySnap != null) {
         lastSnapshotRef.current = todaySnap;
         setSnapshot(todaySnap);
       }
+      const day = todaySnap?.queue_date || lastSnapshotRef.current?.queue_date || queueDay;
+      const q = await fetchDoctorQueueForDate('me', day);
       const nextTokens = q != null && Array.isArray(q) ? q : [];
       setTokens(nextTokens);
       writeDoctorDashboardNavCache({
@@ -169,13 +111,6 @@ export default function DoctorDashboard() {
     }
   }, [doctorId, queueDay, refetch]);
 
-  /** With Supabase, skip immediate refetch after PATCH — debounced realtime updates the RPC snapshot. */
-  const afterMutationSync = useCallback(() => {
-    if (!isSupabaseConfigured) {
-      void reloadQueue();
-    }
-  }, [isSupabaseConfigured, reloadQueue]);
-
   useEffect(() => {
     if (error) toast.error(error);
   }, [error]);
@@ -184,35 +119,15 @@ export default function DoctorDashboard() {
     if (!isSupabaseConfigured || !doctorId) return;
     const q = data?.live_queue;
     if (!Array.isArray(q)) return;
-    const prev = tokensRef.current;
-    const merged = mergeLiveRowsWithPending(prev, q, pendingActionsRef.current);
-    const sorted = [...merged].sort((a, b) => (a.token_number || 0) - (b.token_number || 0));
-    const snap = buildDoctorSnapshotFromRpc(sorted, queueDay);
+    const sorted = [...q].sort((a, b) => (a.token_number || 0) - (b.token_number || 0));
     setTokens(sorted);
-    setSnapshot(snap);
+    setSnapshot(buildDoctorSnapshotFromRpc(sorted, queueDay));
     writeDoctorDashboardNavCache({
       doctorId,
-      snapshot: snap,
+      snapshot: buildDoctorSnapshotFromRpc(sorted, queueDay),
       tokens: sorted,
     });
   }, [data?.live_queue, queueDay, doctorId]);
-
-  useEffect(() => {
-    return () => {
-      for (const t of pendingUnlockTimersRef.current.values()) {
-        clearTimeout(t);
-      }
-      pendingUnlockTimersRef.current.clear();
-    };
-  }, []);
-
-  useEffect(() => {
-    pendingActionsRef.current.clear();
-    for (const t of pendingUnlockTimersRef.current.values()) {
-      clearTimeout(t);
-    }
-    pendingUnlockTimersRef.current.clear();
-  }, [doctorId]);
 
   useEffect(() => {
     if (isSupabaseConfigured || !doctorId) return;
@@ -224,20 +139,27 @@ export default function DoctorDashboard() {
       setProfileLoading(false);
       return;
     }
-    if (!getAccessToken()) {
-      invalidateDoctorDashboardNavCache();
-      setProfileLoading(false);
-      return;
-    }
-    if (currentUser?.id) {
-      const id = currentUser.id ?? null;
-      setDoctorId(id);
-      writeDoctorDashboardNavCache({ doctorId: id, snapshot: null, tokens: [] });
-      setProfileLoading(false);
-      return;
-    }
-    setProfileLoading(clinicProfileLoading);
-  }, [doctorId, currentUser, clinicProfileLoading]);
+    let cancelled = false;
+    (async () => {
+      if (!getAccessToken()) {
+        invalidateDoctorDashboardNavCache();
+        if (!cancelled) setProfileLoading(false);
+        return;
+      }
+      try {
+        const p = await fetchUserProfile();
+        if (cancelled) return;
+        const id = p?.id ?? null;
+        setDoctorId(id);
+        writeDoctorDashboardNavCache({ doctorId: id, snapshot: null, tokens: [] });
+      } finally {
+        if (!cancelled) setProfileLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [doctorId]);
 
   useEffect(() => {
     const onSession = () => {
@@ -255,13 +177,8 @@ export default function DoctorDashboard() {
     profileLoading || (!!doctorId && (isSupabaseConfigured ? dashLoading : restLoading));
   const refreshingUi = isSupabaseConfigured ? refreshing : restLoading;
 
-  /**
-   * REST-only queue path: WebSocket nudges full reload.
-   * When Supabase is configured, `useDashboardData` already subscribes to `queue_tokens` — a second WS
-   * would duplicate every `get_dashboard_data` RPC and flood `/refresh` (JWT) + preflights.
-   */
   useEffect(() => {
-    if (!doctorId || isSupabaseConfigured) return;
+    if (!doctorId) return;
     const url = queueWsUrl(doctorId, queueDate);
     let ws;
     try {
@@ -302,263 +219,161 @@ export default function DoctorDashboard() {
 
   const runStatus = async (tokenId, status, completionExtras = undefined, opts = {}) => {
     const { rethrowError = false } = opts;
-    const tid = String(tokenId);
-    if (processingIdsRef.current.has(tid)) return;
-    processingIdsRef.current.add(tid);
-
-    try {
-      if (status === 'arrived') {
-        pendingActionsRef.current.add(tid);
-        const prevTokens = tokens.map((t) => ({ ...t }));
-        const prevSnapshot = snapshot
-          ? {
-              ...snapshot,
-              current: snapshot.current ? { ...snapshot.current } : snapshot.current,
-              next_in_line: snapshot.next_in_line ? { ...snapshot.next_in_line } : snapshot.next_in_line,
-            }
-          : null;
-        setTokens((ts) =>
-          ts.map((t) => (sameTokenId(t.id, tokenId) ? { ...t, status: 'arrived' } : t)),
-        );
-        setSnapshot((s) => {
-          if (!s?.next_in_line || !sameTokenId(s.next_in_line.id, tokenId)) return s;
-          return { ...s, next_in_line: { ...s.next_in_line, status: 'arrived' } };
-        });
-        try {
-          await patchTokenStatus(tokenId, status);
-          schedulePendingUnlock(tid);
-          window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-          afterMutationSync();
-        } catch (err) {
-          clearPendingUnlock(tid);
-          pendingActionsRef.current.delete(tid);
-          setTokens(prevTokens);
-          setSnapshot(prevSnapshot);
-          toast.error(
-            getApiErrorDetail(err, 'Failed to mark arrival. Please check backend connection.'),
-          );
-        }
-        return;
-      }
-
-      if (status === 'in_consultation') {
-        pendingActionsRef.current.add(tid);
-        const n = snapshot?.next_in_line;
-        if (!n || !sameTokenId(n.id, tokenId)) {
-          try {
-            await patchTokenStatus(tokenId, status);
-            schedulePendingUnlock(tid);
-            window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-            afterMutationSync();
-          } catch (err) {
-            clearPendingUnlock(tid);
-            pendingActionsRef.current.delete(tid);
-            toast.error(getApiErrorDetail(err, 'Action failed'));
+    if (status === 'arrived') {
+      const prevTokens = tokens.map((t) => ({ ...t }));
+      const prevSnapshot = snapshot
+        ? {
+            ...snapshot,
+            current: snapshot.current ? { ...snapshot.current } : snapshot.current,
+            next_in_line: snapshot.next_in_line ? { ...snapshot.next_in_line } : snapshot.next_in_line,
           }
-          return;
-        }
-        const prevTokens = tokens.map((t) => ({ ...t }));
-        const prevSnapshot = cloneDoctorSnapshot(snapshot);
-        const nextTokens = tokens.map((t) =>
-          sameTokenId(t.id, tokenId) ? { ...t, status: 'in_consultation' } : t,
+        : null;
+      setTokens((ts) =>
+        ts.map((t) => (sameTokenId(t.id, tokenId) ? { ...t, status: 'arrived' } : t)),
+      );
+      setSnapshot((s) => {
+        if (!s?.next_in_line || !sameTokenId(s.next_in_line.id, tokenId)) return s;
+        return { ...s, next_in_line: { ...s.next_in_line, status: 'arrived' } };
+      });
+      try {
+        await patchTokenStatus(tokenId, status);
+        window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+          void reloadQueue();
+      } catch (err) {
+        setTokens(prevTokens);
+        setSnapshot(prevSnapshot);
+        toast.error(
+          getApiErrorDetail(err, 'Failed to mark arrival. Please check backend connection.'),
         );
-        setTokens(nextTokens);
-        setSnapshot((s) => {
-          if (!s) return s;
-          return {
-            ...s,
-            current: { ...n, status: 'in_consultation' },
-            next_in_line: pickNextInLineFromTokens(nextTokens, [tokenId]),
-          };
-        });
+      }
+      return;
+    }
+
+    if (status === 'in_consultation') {
+      const n = snapshot?.next_in_line;
+      if (!n || !sameTokenId(n.id, tokenId)) {
         try {
           await patchTokenStatus(tokenId, status);
-          schedulePendingUnlock(tid);
           window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-          afterMutationSync();
+          void reloadQueue();
         } catch (err) {
-          clearPendingUnlock(tid);
-          pendingActionsRef.current.delete(tid);
-          setTokens(prevTokens);
-          setSnapshot(prevSnapshot);
           toast.error(getApiErrorDetail(err, 'Action failed'));
         }
         return;
       }
-
-      if (status === 'completed') {
-        const body = {
-          is_follow_up: false,
-          ...(completionExtras && typeof completionExtras === 'object' && !Array.isArray(completionExtras)
-            ? completionExtras
-            : {}),
+      const prevTokens = tokens.map((t) => ({ ...t }));
+      const prevSnapshot = cloneDoctorSnapshot(snapshot);
+      const nextTokens = tokens.map((t) =>
+        sameTokenId(t.id, tokenId) ? { ...t, status: 'in_consultation' } : t,
+      );
+      setTokens(nextTokens);
+      setSnapshot((s) => {
+        if (!s) return s;
+        return {
+          ...s,
+          current: { ...n, status: 'in_consultation' },
+          next_in_line: pickNextInLineFromTokens(nextTokens, [tokenId]),
         };
-        const cur = snapshot?.current;
-        const rowEarly = tokens.find((r) => sameTokenId(r.id, tokenId));
-        const stEarly = String(rowEarly?.status ?? '').toLowerCase();
-        const curMatch = cur && sameTokenId(cur.id, tokenId);
+      });
+      try {
+        await patchTokenStatus(tokenId, status);
+        window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+          void reloadQueue();
+      } catch (err) {
+        setTokens(prevTokens);
+        setSnapshot(prevSnapshot);
+        toast.error(getApiErrorDetail(err, 'Action failed'));
+      }
+      return;
+    }
 
-        if (stEarly === 'completed') {
-          return;
-        }
-        if (!curMatch) {
-          if (!rowEarly) {
-            afterMutationSync();
-            return;
-          }
-          if (stEarly !== 'in_consultation') {
-            toast.message('End consultation is only available when the visit is in consultation.');
-            return;
-          }
-        }
-
-        pendingActionsRef.current.add(tid);
-
-        if (!cur || !sameTokenId(cur.id, tokenId)) {
-          setConsultEndBusy(true);
-          try {
-            await patchTokenStatus(tokenId, status, body);
-            schedulePendingUnlock(tid);
-            window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-            afterMutationSync();
-          } catch (err) {
-            if (isBenignQueueCompleteDuplicateError(err)) {
-              clearPendingUnlock(tid);
-              pendingActionsRef.current.delete(tid);
-              window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-              afterMutationSync();
-            } else {
-              clearPendingUnlock(tid);
-              pendingActionsRef.current.delete(tid);
-              if (rethrowError) throw err;
-              toast.error(getApiErrorDetail(err, 'Action failed'));
-            }
-          } finally {
-            setConsultEndBusy(false);
-          }
-          return;
-        }
-
-        const prevTokens = tokens.map((t) => ({ ...t }));
-        const prevSnapshot = cloneDoctorSnapshot(snapshot);
-        const nextTokens = tokens.map((t) =>
-          sameTokenId(t.id, tokenId) ? { ...t, status: 'completed' } : t,
-        );
-        setTokens(nextTokens);
-        setSnapshot((s) => {
-          if (!s) return s;
-          return {
-            ...s,
-            current: null,
-            next_in_line: pickNextInLineFromTokens(nextTokens, [tokenId]),
-          };
-        });
+    if (status === 'completed') {
+      const body = {
+        is_follow_up: false,
+        ...(completionExtras && typeof completionExtras === 'object' && !Array.isArray(completionExtras)
+          ? completionExtras
+          : {}),
+      };
+      const cur = snapshot?.current;
+      if (!cur || !sameTokenId(cur.id, tokenId)) {
         setConsultEndBusy(true);
         try {
           await patchTokenStatus(tokenId, status, body);
-          schedulePendingUnlock(tid);
           window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-          afterMutationSync();
+          void reloadQueue();
         } catch (err) {
-          if (isBenignQueueCompleteDuplicateError(err)) {
-            clearPendingUnlock(tid);
-            pendingActionsRef.current.delete(tid);
-            window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-            afterMutationSync();
-          } else {
-            clearPendingUnlock(tid);
-            pendingActionsRef.current.delete(tid);
-            setTokens(prevTokens);
-            setSnapshot(prevSnapshot);
-            if (rethrowError) throw err;
-            toast.error(getApiErrorDetail(err, 'Action failed'));
-          }
+          if (rethrowError) throw err;
+          toast.error(getApiErrorDetail(err, 'Action failed'));
         } finally {
           setConsultEndBusy(false);
         }
         return;
       }
-
-      pendingActionsRef.current.add(tid);
+      const prevTokens = tokens.map((t) => ({ ...t }));
+      const prevSnapshot = cloneDoctorSnapshot(snapshot);
+      const nextTokens = tokens.map((t) =>
+        sameTokenId(t.id, tokenId) ? { ...t, status: 'completed' } : t,
+      );
+      setTokens(nextTokens);
+      setSnapshot((s) => {
+        if (!s) return s;
+        return {
+          ...s,
+          current: null,
+          next_in_line: pickNextInLineFromTokens(nextTokens, [tokenId]),
+        };
+      });
+      setConsultEndBusy(true);
       try {
-        await patchTokenStatus(tokenId, status);
-        schedulePendingUnlock(tid);
+        await patchTokenStatus(tokenId, status, body);
         window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-        afterMutationSync();
+          void reloadQueue();
       } catch (err) {
-        clearPendingUnlock(tid);
-        pendingActionsRef.current.delete(tid);
-        toast.error(
-          getApiErrorDetail(
-            err,
-            status === 'arrived'
-              ? 'Failed to mark arrival. Please check backend connection.'
-              : 'Action failed',
-          ),
-        );
+        setTokens(prevTokens);
+        setSnapshot(prevSnapshot);
+        if (rethrowError) throw err;
+        toast.error(getApiErrorDetail(err, 'Action failed'));
+      } finally {
+        setConsultEndBusy(false);
       }
-    } finally {
-      processingIdsRef.current.delete(tid);
+      return;
+    }
+
+    try {
+      await patchTokenStatus(tokenId, status);
+      window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+          void reloadQueue();
+    } catch (err) {
+      toast.error(
+        getApiErrorDetail(
+          err,
+          status === 'arrived'
+            ? 'Failed to mark arrival. Please check backend connection.'
+            : 'Action failed',
+        ),
+      );
     }
   };
 
   const onReorder = async (tokenId) => {
-    const tid = String(tokenId);
-    if (processingIdsRef.current.has(tid)) return;
-    processingIdsRef.current.add(tid);
-    pendingActionsRef.current.add(tid);
-    const prevTokens = tokens.map((t) => ({ ...t }));
     try {
-      const res = await reorderQueueToken(tokenId);
-      const nextTokens = prevTokens.map((t) =>
-        sameTokenId(t.id, tokenId) ? mergeReorderTokenRow(t, res) : t,
-      );
-      const dayKey = snapshot?.queue_date || queueDay;
-      const snap = buildDoctorSnapshotFromRpc(nextTokens, dayKey);
-      setTokens(nextTokens);
-      setSnapshot(snap);
-      writeDoctorDashboardNavCache({ doctorId, snapshot: snap, tokens: nextTokens });
-      schedulePendingUnlock(tid);
-      afterMutationSync();
+      await reorderQueueToken(tokenId);
+          void reloadQueue();
       toast.success('Token shifted down');
     } catch (err) {
-      clearPendingUnlock(tid);
-      pendingActionsRef.current.delete(tid);
-      setTokens(prevTokens);
       toast.error(getApiErrorDetail(err, 'Could not shift token'));
-    } finally {
-      processingIdsRef.current.delete(tid);
     }
   };
 
   const onCancel = async (tokenId) => {
-    const tid = String(tokenId);
-    if (processingIdsRef.current.has(tid)) return;
     const ok = window.confirm('Cancel this token?');
     if (!ok) return;
-    processingIdsRef.current.add(tid);
-    pendingActionsRef.current.add(tid);
-    const prevTokens = tokens.map((t) => ({ ...t }));
-    const prevSnapshot = cloneDoctorSnapshot(snapshot);
-    const nextTokens = tokens.filter((t) => !sameTokenId(t.id, tokenId));
-    const dayKey = snapshot?.queue_date || queueDay;
-    const snap = buildDoctorSnapshotFromRpc(nextTokens, dayKey);
-    setTokens(nextTokens);
-    setSnapshot(snap);
-    writeDoctorDashboardNavCache({ doctorId, snapshot: snap, tokens: nextTokens });
     try {
       await deleteToken(tokenId);
-      schedulePendingUnlock(tid);
-      afterMutationSync();
       toast.success('Token cancelled');
+          void reloadQueue();
     } catch (err) {
-      clearPendingUnlock(tid);
-      pendingActionsRef.current.delete(tid);
-      setTokens(prevTokens);
-      setSnapshot(prevSnapshot);
       toast.error(getApiErrorDetail(err, 'Could not cancel token'));
-    } finally {
-      processingIdsRef.current.delete(tid);
     }
   };
 
@@ -711,43 +526,31 @@ export default function DoctorDashboard() {
             {activeWaiting.length === 0 ? (
               <p className="mt-4 text-sm text-slate-500">No patients in queue.</p>
             ) : (
-              activeWaiting.length > 20 ? (
-                <div className="mt-4">
-                  <List
-                    rowComponent={ActiveQueueRow}
-                    rowCount={activeWaiting.length}
-                    rowHeight={72}
-                    rowProps={{ items: activeWaiting, onReorder }}
-                    style={{ height: 432 }}
-                  />
-                </div>
-              ) : (
-                <ul className="mt-4 divide-y divide-slate-100">
-                  {activeWaiting.map((t) => (
-                    <li key={t.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
-                      <div>
-                        <span className="text-lg font-bold text-blue-600">#{t.token_number}</span>{' '}
-                        <span className="font-semibold text-slate-900">{t.patient_name}</span>
-                        <span className="ml-2 rounded-md bg-slate-100 px-2 py-0.5 text-xs font-semibold uppercase text-slate-600">
-                          {t.status}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-sm text-slate-600">{t.patient_phone}</span>
-                        {(t.status === 'waiting' || t.status === 'arrived') && (
-                          <button
-                            type="button"
-                            onClick={() => onReorder(t.id)}
-                            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700"
-                          >
-                            Shift +2
-                          </button>
-                        )}
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              )
+              <ul className="mt-4 divide-y divide-slate-100">
+                {activeWaiting.map((t) => (
+                  <li key={t.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                    <div>
+                      <span className="text-lg font-bold text-blue-600">#{t.token_number}</span>{' '}
+                      <span className="font-semibold text-slate-900">{t.patient_name}</span>
+                      <span className="ml-2 rounded-md bg-slate-100 px-2 py-0.5 text-xs font-semibold uppercase text-slate-600">
+                        {t.status}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-sm text-slate-600">{t.patient_phone}</span>
+                      {(t.status === 'waiting' || t.status === 'arrived') && (
+                        <button
+                          type="button"
+                          onClick={() => onReorder(t.id)}
+                          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700"
+                        >
+                          Shift +2
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
             )}
           </section>
         </>

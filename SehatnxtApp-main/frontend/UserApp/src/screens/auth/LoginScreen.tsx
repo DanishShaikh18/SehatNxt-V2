@@ -15,7 +15,6 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAuth } from '../../context/AuthContext';
-import { googleSignInClientConfig } from '../../config/googleSignIn';
 import { friendlyAuthErrorMessage, isAxiosNetworkError, LoginRequest } from '../../services/api';
 
 const LoginScreen = () => {
@@ -49,13 +48,6 @@ const LoginScreen = () => {
 
   const handleGoogleLogin = async () => {
     try {
-      if (__DEV__) {
-        console.log('[Login] Google client env present:', {
-          androidClientId: Boolean(googleSignInClientConfig.androidClientId),
-          webClientId: Boolean(googleSignInClientConfig.webClientId),
-          iosClientId: Boolean(googleSignInClientConfig.iosClientId),
-        });
-      }
       console.log('Google Button Clicked');
       await signInWithGoogle();
     } catch (error: any) {

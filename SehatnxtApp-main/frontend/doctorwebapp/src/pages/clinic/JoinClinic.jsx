@@ -85,7 +85,7 @@ export default function JoinClinic() {
         ? { clinic_id: clinicIdStr }
         : { clinic_id: clinicIdStr, working_days: [...days] };
       const joined = await joinClinicRequest(payload);
-      let profile = await fetchUserProfile({ force: true });
+      let profile = await fetchUserProfile();
       const clinicId =
         profile.clinic_id ?? joined?.id ?? (selectedClinic?.id != null ? String(selectedClinic.id) : null);
       if (clinicId != null) {

@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { LS, readUserData } from '@/lib/approvalPipeline';
-import MainDoctorDashboard from './MainDoctorDashboard';
+import MainOwnerDashboard from './MainOwnerDashboard';
 import DoctorDashboard from './DoctorDashboard';
 import ReceptionistDashboard from './ReceptionistDashboard';
 
@@ -24,7 +24,7 @@ function readIsOwner() {
 
 /**
  * Picks the overview dashboard by persisted role and remounts when role/session changes.
- * Clinic owners always get MainDoctorDashboard; sub-doctors (staff) get DoctorDashboard.
+ * Clinic owners always get MainOwnerDashboard; sub-doctors (staff) get DoctorDashboard.
  */
 export default function DashboardRoleOutlet() {
   const role = useSyncExternalStore(subscribe, readRole, readRole);
@@ -40,10 +40,10 @@ export default function DashboardRoleOutlet() {
     return <ReceptionistDashboard key={mountKey} />;
   }
   if (isOwner || role === 'owner') {
-    return <MainDoctorDashboard key={mountKey} />;
+    return <MainOwnerDashboard key={mountKey} />;
   }
   if (role === 'doctor') {
     return <DoctorDashboard key={mountKey} />;
   }
-  return <MainDoctorDashboard key={mountKey} />;
+  return <MainOwnerDashboard key={mountKey} />;
 }

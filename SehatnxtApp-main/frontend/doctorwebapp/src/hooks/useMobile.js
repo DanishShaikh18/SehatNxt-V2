@@ -4,22 +4,10 @@ export function useMobile(breakpoint = 768) {
   const [isMobile, setIsMobile] = useState(false);
 
   useEffect(() => {
-    let debounceTimer = null;
-    const check = () => {
-      if (debounceTimer != null) {
-        window.clearTimeout(debounceTimer);
-      }
-      debounceTimer = window.setTimeout(() => {
-        debounceTimer = null;
-        setIsMobile(window.innerWidth < breakpoint);
-      }, 150);
-    };
+    const check = () => setIsMobile(window.innerWidth < breakpoint);
     check();
     window.addEventListener('resize', check);
-    return () => {
-      window.removeEventListener('resize', check);
-      if (debounceTimer != null) window.clearTimeout(debounceTimer);
-    };
+    return () => window.removeEventListener('resize', check);
   }, [breakpoint]);
 
   return isMobile;

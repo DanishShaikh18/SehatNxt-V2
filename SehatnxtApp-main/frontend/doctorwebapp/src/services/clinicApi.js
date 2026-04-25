@@ -1,20 +1,6 @@
 import api from './api';
 import { applyBreakRowsToSlotsFlat } from '@/lib/slotScheduledBreaks';
 
-const clinicStatsInflight = new Map();
-
-async function fetchWithRetry(requestFn, retries = 3, backoff = 500) {
-  for (let i = 0; i < retries; i++) {
-    try {
-      return await requestFn();
-    } catch (err) {
-      if (i === retries - 1) throw err;
-      await new Promise((resolve) => setTimeout(resolve, backoff * (i + 1)));
-    }
-  }
-  return null;
-}
-
 /**
  * POST /api/v1/clinics/ — creator becomes clinic owner (Main Doctor).
  * Payload matches backend `ClinicCreateRequest`: name, address, phone, city, state, pincode.
@@ -95,18 +81,8 @@ export async function fetchClinicQueueDoctors(clinicId) {
 export async function fetchClinicStats(clinicId, queueDate, requestConfig = {}) {
   const params = {};
   if (queueDate) params.queue_date = queueDate;
-  const key = `${clinicId || ''}|${queueDate || ''}`;
-  if (!requestConfig?.signal && clinicStatsInflight.has(key)) {
-    return clinicStatsInflight.get(key);
-  }
-  const req = api
-    .get(`/api/v1/clinics/${clinicId}/stats`, { params, ...requestConfig })
-    .then(({ data }) => data || {})
-    .finally(() => {
-      clinicStatsInflight.delete(key);
-    });
-  if (!requestConfig?.signal) clinicStatsInflight.set(key, req);
-  return req;
+  const { data } = await api.get(`/api/v1/clinics/${clinicId}/stats`, { params, ...requestConfig });
+  return data || {};
 }
 
 /** GET /api/v1/clinics/{id}/queue/live */
@@ -197,11 +173,6 @@ export async function fetchScheduledBreaks(clinicId, { breakDate, doctorId } = {
   return Array.isArray(data) ? data : [];
 }
 
-/** DELETE /api/v1/clinics/{id}/scheduled-breaks/{breakId} */
-export async function deleteScheduledBreak(clinicId, breakId) {
-  await api.delete(`/api/v1/clinics/${clinicId}/scheduled-breaks/${breakId}`);
-}
-
 /** GET /api/v1/queue/stats — pass doctor_id or clinic_id; optional axios config (signal) */
 export async function fetchQueueStats({ doctorId, clinicId, queueDate, ...requestConfig }) {
   const params = {};
@@ -254,25 +225,6 @@ export async function patchTokenStatus(tokenId, status, extras) {
   }
   const { data } = await api.patch(`/api/v1/queue/token/${tokenId}/status`, body, { timeout: 30_000 });
   return data;
-}
-
-/**
- * GET /api/v1/clinics/{id}/queue/snapshot — stats + live + completed in one request (all-doctors queue view).
- */
-export async function fetchClinicQueueSnapshot(clinicId, { queueDate, followUpOnly = false, signal } = {}) {
-  const params = {};
-  if (queueDate) params.queue_date = queueDate;
-  if (followUpOnly) params.follow_up_only = true;
-  const { data } = await api.get(`/api/v1/clinics/${clinicId}/queue/snapshot`, {
-    params,
-    ...(signal ? { signal } : {}),
-  });
-  const stats = data?.stats && typeof data.stats === 'object' ? data.stats : {};
-  return {
-    stats,
-    live: Array.isArray(data?.live) ? data.live : [],
-    completed: Array.isArray(data?.completed) ? data.completed : [],
-  };
 }
 
 /** GET /api/v1/clinics/{id}/queue/completed — completed rows for receptionist dashboard */
@@ -379,8 +331,8 @@ function rebuildGroupedFromFlat(flat) {
  */
 export async function fetchAvailableSlots(doctorId, slotDateYyyyMmDd, options = {}) {
   const { clinicId } = options;
-  const { data } = await fetchWithRetry(() =>
-    api.get(`/api/v1/slots/${encodeURIComponent(doctorId)}/${slotDateYyyyMmDd}`),
+  const { data } = await api.get(
+    `/api/v1/slots/${encodeURIComponent(doctorId)}/${slotDateYyyyMmDd}`,
   );
   let normalized = normalizeSlotsResponse(data);
   const cid = clinicId != null && String(clinicId).trim() !== '' ? String(clinicId) : null;

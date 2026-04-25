@@ -149,5 +149,4 @@ export const pageNavKeys = {
   patients: (role, clinicId) => `patients|${(role || '').toLowerCase()}|${clinicId ?? ''}`,
   profile: () => 'profile',
   settings: () => 'settings',
-  assignPatientDraft: (clinicId) => `assignPatientDraft|${String(clinicId || '')}`,
 };

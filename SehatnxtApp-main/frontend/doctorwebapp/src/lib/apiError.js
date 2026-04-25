@@ -74,20 +74,6 @@ export function isBenignDashboardDataError(err) {
   return false;
 }
 
-/** Backend rejects a second "complete" on an already-completed token (double submit / stale UI). */
-export function isBenignQueueCompleteDuplicateError(err) {
-  const ax = err?.response?.data;
-  const code = err?.code || ax?.error?.code || ax?.code;
-  if (code !== 'INVALID_STATUS_TRANSITION') return false;
-  const text = String(
-    ax?.message || ax?.error?.detail || getApiErrorDetail(err, '') || '',
-  ).toLowerCase();
-  return (
-    text.includes("from 'completed'") ||
-    (text.includes('completed') && text.includes("to 'completed'"))
-  );
-}
-
 /** True for timeouts, no response, connection refused — user should see a toast. */
 export function isConnectionFailure(err) {
   if (err == null) return false;

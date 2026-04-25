@@ -9,10 +9,8 @@ import React, {
   useMemo,
 } from 'react';
 import * as WebBrowser from 'expo-web-browser';
-import * as AuthSession from 'expo-auth-session';
 import * as Linking from 'expo-linking';
 import { useLinkingURL, useURL } from 'expo-linking';
-import Constants from 'expo-constants';
 import * as Location from 'expo-location';
 import type { Session } from '@supabase/supabase-js';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -23,12 +21,13 @@ import { supabase } from '../services/supabase';
 WebBrowser.maybeCompleteAuthSession();
 
 /**
- * Standalone / preview APK: `sehatnxt://google-auth` (must be allowlisted in Supabase → Auth → Redirect URLs).
- * Expo Go dev: `Linking.createURL('auth/callback')` so Metro host (exp://…) still matches Supabase during dev.
- * Override: EXPO_PUBLIC_AUTH_REDIRECT_USE_ENV=true + EXPO_PUBLIC_AUTH_REDIRECT_URL=…
+ * OAuth redirect must match the host Metro is using (see "Metro waiting on exp://…").
+ * A static EXPO_PUBLIC_AUTH_REDIRECT_URL often breaks USB (127.0.0.1) vs Wi‑Fi (192.168.x.x).
+ * Default: Linking.createURL — always aligned with the current session.
+ * Opt-in fixed URL: set EXPO_PUBLIC_AUTH_REDIRECT_USE_ENV=true and EXPO_PUBLIC_AUTH_REDIRECT_URL=…
  */
 function resolveOAuthRedirectUrl(): string {
-  const expoGoMetro = Linking.createURL('auth/callback').replace(/\/$/, '');
+  const dynamic = Linking.createURL('auth/callback').replace(/\/$/, '');
   const fromEnv =
     typeof process.env.EXPO_PUBLIC_AUTH_REDIRECT_URL === 'string'
       ? process.env.EXPO_PUBLIC_AUTH_REDIRECT_URL.trim().replace(/\/$/, '')
@@ -38,45 +37,23 @@ function resolveOAuthRedirectUrl(): string {
     process.env.EXPO_PUBLIC_AUTH_REDIRECT_USE_ENV === 'true';
 
   if (useEnv && fromEnv) {
-    if (__DEV__ && fromEnv !== expoGoMetro) {
+    if (__DEV__ && fromEnv !== dynamic) {
       console.warn(
         '[Auth] OAuth redirect from env (may differ from Metro):',
         fromEnv,
         '| Metro URL:',
-        expoGoMetro
+        dynamic
       );
     }
     return fromEnv;
   }
 
-  if (__DEV__ && fromEnv && fromEnv !== expoGoMetro) {
+  if (__DEV__ && fromEnv && fromEnv !== dynamic) {
     console.warn(
       '[Auth] Ignoring EXPO_PUBLIC_AUTH_REDIRECT_URL for OAuth; use the Metro URL below in Supabase, or set EXPO_PUBLIC_AUTH_REDIRECT_USE_ENV=true to force env.'
     );
   }
-
-  // `native` is required for standalone: without it, `makeRedirectUri` calls
-  // `Linking.createURL`, which throws if `Constants.expoConfig.scheme` is missing
-  // at runtime in some EAS builds ("no custom scheme defined").
-  const standaloneRedirect = AuthSession.makeRedirectUri({
-    native: 'sehatnxt://google-auth',
-    scheme: 'sehatnxt',
-    path: 'google-auth',
-  }).replace(/\/$/, '');
-
-  const isExpoGo = Constants.appOwnership === 'expo';
-  if (isExpoGo) {
-    if (__DEV__) {
-      console.log('[Auth] Expo Go OAuth redirect (add to Supabase):', expoGoMetro);
-      console.log('[Auth] Standalone / APK OAuth redirect (add to Supabase):', standaloneRedirect);
-    }
-    return expoGoMetro;
-  }
-
-  if (__DEV__) {
-    console.log('[Auth] Redirect URI being used:', standaloneRedirect);
-  }
-  return standaloneRedirect;
+  return dynamic;
 }
 
 async function waitForSupabaseSession(maxMs: number): Promise<Session | null> {
@@ -96,7 +73,6 @@ function isOAuthRedirectUrl(url: string | null | undefined): boolean {
   if (lower.includes('#access_token') || lower.includes('access_token=')) return true;
   if (lower.includes('refresh_token=')) return true;
   if (lower.includes('auth/callback')) return true;
-  if (lower.includes('google-auth')) return true;
   try {
     const parsed = Linking.parse(url);
     const code = parsed.queryParams?.code;

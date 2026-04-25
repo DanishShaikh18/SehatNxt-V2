@@ -13,18 +13,6 @@ export default defineConfig({
   /** Always load `.env` from this app folder (doctorwebapp), not the cwd. */
   envDir: __dirname,
   plugins: [react()],
-  build: {
-    minify: 'terser',
-    rollupOptions: {
-      output: {
-        manualChunks(id) {
-          if (!id.includes('node_modules')) return;
-          if (id.includes('react-router-dom')) return 'router';
-          if (id.includes('react-dom') || id.includes('/react/')) return 'react-vendor';
-        },
-      },
-    },
-  },
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),

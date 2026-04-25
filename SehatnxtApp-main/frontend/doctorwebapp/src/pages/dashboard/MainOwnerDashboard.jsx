@@ -12,11 +12,11 @@ import {
   Loader2,
 } from 'lucide-react';
 import { getAccessToken } from '@/services/api';
+import { fetchProfileAndResolveClinic, resolveClinicId } from '@/services/userProfile';
+import { applyProfileToSession } from '@/lib/approvalPipeline';
 import { getApiErrorDetail, isBenignDashboardDataError, isConnectionFailure } from '@/lib/apiError';
-import { fetchClinicStats, setClinicMemberActive } from '@/services/clinicApi';
-import { useClinicData } from '@/context/GlobalDataContext';
+import { fetchClinicMembers, fetchClinicStats, setClinicMemberActive } from '@/services/clinicApi';
 import { todayIsoLocal } from '@/lib/queueMetrics';
-import { getCache, setCache, clearCache } from '@/utils/cache';
 import {
   readMainOwnerDashboardNavCache,
   writeMainOwnerDashboardNavCache,
@@ -168,17 +168,9 @@ function MemberList({ pending, approved, emptyHint, onApproveMember, approvingId
 }
 
 const DASHBOARD_TOAST_ID = 'main-owner-dashboard-fetch';
-
-const STATS_TTL_MS = 60_000;
-const doctorDashboardStatsKey = (cid, day) => `doctor_dashboard_stats:${cid}:${day}`;
+const STATS_POLL_MS = 45_000;
 
 export default function MainOwnerDashboard() {
-  const {
-    clinicId: ctxClinicId,
-    members: ctxMembers,
-    profileLoading: ctxProfileLoading,
-    refreshMembers,
-  } = useClinicData();
   const boot = useMemo(() => readMainOwnerDashboardNavCache(), []);
   const [tab, setTab] = useState('overview');
   const [clinicId, setClinicId] = useState(boot?.clinicId ?? null);
@@ -195,38 +187,34 @@ export default function MainOwnerDashboard() {
   const [refreshing, setRefreshing] = useState(false);
 
   const hasSuccessfulFetchRef = useRef(!!boot);
-  const rosterRef = useRef({ doctors, receptionists });
-  rosterRef.current = { doctors, receptionists };
+  /** When set, skip repeated `fetchProfileAndResolveClinic` on poll/refresh (invalidate on session). */
+  const cachedClinicIdRef = useRef(boot?.clinicId ?? null);
 
-  useEffect(() => {
-    if (!ctxMembers) return;
-    const docList = Array.isArray(ctxMembers.doctors) ? ctxMembers.doctors : [];
-    const recList = Array.isArray(ctxMembers.receptionists) ? ctxMembers.receptionists : [];
-    setDoctors(docList);
-    setReceptionists(recList);
-  }, [ctxMembers]);
-
-  const refresh = useCallback(async (opts = {}) => {
-    const force = opts.force === true;
+  const refresh = useCallback(async () => {
     if (!getAccessToken()) {
       invalidateMainOwnerDashboardNavCache();
+      cachedClinicIdRef.current = null;
       setInitialLoading(false);
       setRefreshing(false);
       return;
     }
 
-    if (ctxProfileLoading && ctxClinicId == null) {
-      return;
-    }
-
-    const cid = ctxClinicId;
     const isBackground = hasSuccessfulFetchRef.current;
     if (isBackground) setRefreshing(true);
     else setInitialLoading(true);
 
     setLoadError(null);
     try {
-      setClinicId(cid ?? null);
+      let cid = cachedClinicIdRef.current;
+      if (cid == null) {
+        const { profile: p, clinicId: cidFromApi } = await fetchProfileAndResolveClinic();
+        cid = cidFromApi ?? resolveClinicId(p);
+        applyProfileToSession(p);
+        if (cid != null) {
+          cachedClinicIdRef.current = cid;
+        }
+      }
+      setClinicId(cid);
       if (cid == null) {
         setDoctors([]);
         setReceptionists([]);
@@ -242,36 +230,14 @@ export default function MainOwnerDashboard() {
       }
 
       const day = todayIsoLocal();
-      const statsKey = doctorDashboardStatsKey(cid, day);
-      if (!force) {
-        const hit = getCache(statsKey);
-        if (hit) {
-          setQueueStats(hit);
-          hasSuccessfulFetchRef.current = true;
-          const docList = Array.isArray(ctxMembers?.doctors) ? ctxMembers.doctors : rosterRef.current.doctors;
-          const recList = Array.isArray(ctxMembers?.receptionists)
-            ? ctxMembers.receptionists
-            : rosterRef.current.receptionists;
-          writeMainOwnerDashboardNavCache({
-            clinicId: cid,
-            doctors: docList,
-            receptionists: recList,
-            queueStats: hit,
-          });
-          if (!isBackground) {
-            setInitialLoading(false);
-            setRefreshing(false);
-          } else {
-            setRefreshing(false);
-          }
-          return;
-        }
-      }
-
-      const [clinicStats] = await Promise.all([fetchClinicStats(cid, day).catch(() => ({}))]);
-      const { doctors: dPrev, receptionists: rPrev } = rosterRef.current;
-      const docList = Array.isArray(ctxMembers?.doctors) ? ctxMembers.doctors : dPrev;
-      const recList = Array.isArray(ctxMembers?.receptionists) ? ctxMembers.receptionists : rPrev;
+      const [members, clinicStats] = await Promise.all([
+        fetchClinicMembers(cid),
+        fetchClinicStats(cid, day).catch(() => ({})),
+      ]);
+      const docList = Array.isArray(members?.doctors) ? members.doctors : [];
+      const recList = Array.isArray(members?.receptionists) ? members.receptionists : [];
+      setDoctors(docList);
+      setReceptionists(recList);
 
       const queueTotal =
         typeof clinicStats.total === 'number' && !Number.isNaN(clinicStats.total)
@@ -291,7 +257,6 @@ export default function MainOwnerDashboard() {
         avgMin: null,
       };
       setQueueStats(nextStats);
-      setCache(statsKey, nextStats, STATS_TTL_MS);
       writeMainOwnerDashboardNavCache({
         clinicId: cid,
         doctors: docList,
@@ -309,29 +274,38 @@ export default function MainOwnerDashboard() {
         if (!hasSuccessfulFetchRef.current) {
           setLoadError('Could not reach the server. Check that the API is running on port 8000.');
         } else {
-          setLoadError('Could not refresh — showing last loaded data.');
+          setLoadError('Could not refresh — showing last loaded data. Will retry on the next poll.');
         }
       } else {
         setLoadError(e?.detail || e?.message || 'Could not load dashboard.');
         toast.error(getApiErrorDetail(e, 'Could not load dashboard.'), { id: DASHBOARD_TOAST_ID });
       }
+      // Stale-while-revalidate: never clear doctors / receptionists / queueStats on failure.
     } finally {
       setInitialLoading(false);
       setRefreshing(false);
     }
-  }, [ctxClinicId, ctxProfileLoading, ctxMembers]);
+  }, []);
 
   useEffect(() => {
-    void refresh();
+    refresh();
   }, [refresh]);
 
   useEffect(() => {
     const onSession = () => {
       invalidateMainOwnerDashboardNavCache();
+      cachedClinicIdRef.current = null;
       if (getAccessToken()) void refresh();
     };
     window.addEventListener('sehatnxt-session', onSession);
     return () => window.removeEventListener('sehatnxt-session', onSession);
+  }, [refresh]);
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      refresh();
+    }, STATS_POLL_MS);
+    return () => clearInterval(id);
   }, [refresh]);
 
   const approveMember = useCallback(
@@ -341,16 +315,14 @@ export default function MainOwnerDashboard() {
       try {
         await setClinicMemberActive(clinicId, userId, true);
         toast.success('Staff activated — they can use the clinic dashboard now.');
-        clearCache(doctorDashboardStatsKey(clinicId, todayIsoLocal()));
-        await refreshMembers(true);
-        await refresh({ force: true });
+        await refresh();
       } catch (e) {
         toast.error(getApiErrorDetail(e, 'Could not activate this member.'));
       } finally {
         setApprovingId(null);
       }
     },
-    [clinicId, refresh, refreshMembers]
+    [clinicId, refresh]
   );
 
   const doctorPending = useMemo(
@@ -403,18 +375,9 @@ export default function MainOwnerDashboard() {
 
   if (initialLoading) {
     return (
-      <div className="space-y-8 pb-4 font-jakarta md:space-y-10">
-        <div className="h-10 w-64 max-w-full animate-pulse rounded-xl bg-slate-200/90" />
-        <p className="h-4 w-80 max-w-full animate-pulse rounded bg-slate-200/80" />
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
-          {[1, 2, 3].map((k) => (
-            <div key={k} className="h-[120px] animate-pulse rounded-2xl bg-slate-200/70" />
-          ))}
-        </div>
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-          <div className="h-[280px] animate-pulse rounded-2xl bg-slate-200/60" />
-          <div className="h-[280px] animate-pulse rounded-2xl bg-slate-200/60" />
-        </div>
+      <div className="flex min-h-[40vh] flex-col items-center justify-center gap-4 pb-4 font-jakarta">
+        <Loader2 className="h-10 w-10 animate-spin text-blue-600" aria-hidden />
+        <p className="text-sm font-medium text-slate-500">Loading dashboard…</p>
       </div>
     );
   }
@@ -533,7 +496,7 @@ export default function MainOwnerDashboard() {
         </ActivityPanel>
       </div>
       <p className="text-center text-[10px] font-medium uppercase tracking-[0.2em] text-slate-400">
-        Queue data for {todayIsoLocal()}
+        Stats refresh every {STATS_POLL_MS / 1000}s · queue data for {todayIsoLocal()}
       </p>
         </>
       )}

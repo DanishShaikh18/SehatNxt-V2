@@ -3,9 +3,11 @@ import { Link } from 'react-router-dom';
 import { Users, Activity, CheckCircle2, ListOrdered, Calendar, Loader2, Bell } from 'lucide-react';
 import { toast } from 'sonner';
 import { getAccessToken } from '@/services/api';
-import { useClinicData } from '@/context/GlobalDataContext';
+import { fetchProfileAndResolveClinic, resolveClinicId } from '@/services/userProfile';
+import { applyProfileToSession } from '@/lib/approvalPipeline';
 import {
-  fetchClinicQueueSnapshot,
+  fetchClinicStats,
+  fetchClinicQueueLive,
   patchTokenStatus,
   reorderQueueToken,
   deleteToken,
@@ -60,7 +62,6 @@ const ACTIVE = new Set(['waiting', 'arrived', 'in_consultation']);
 const ARRIVED_BUSY_MAX_MS = 900;
 
 export default function ReceptionistDashboard() {
-  const { clinicId: ctxClinicId, profileLoading: clinicProfileLoading } = useClinicData();
   const boot = useMemo(() => receptionistBoot(), []);
   const [clinicId, setClinicId] = useState(() => boot.snap?.clinicId ?? null);
   const [queueRows, setQueueRows] = useState(() => boot.snap?.queueRows ?? []);
@@ -84,26 +85,25 @@ export default function ReceptionistDashboard() {
     setBusyId((id) => (id != null && String(id) === String(tid) ? null : id));
   }, []);
 
-  useEffect(() => {
-    if (ctxClinicId) {
-      cachedClinicIdRef.current = ctxClinicId;
-    }
-  }, [ctxClinicId]);
-
   const refresh = useCallback(async () => {
     if (!getAccessToken()) {
       invalidateReceptionistDashboardNavCache();
       cachedClinicIdRef.current = null;
       return;
     }
-    if (clinicProfileLoading && ctxClinicId == null) {
-      return;
-    }
     const isBackground = hasFetchedOnceRef.current;
     if (isBackground) setRefreshing(true);
     setLoadHint(null);
     try {
-      let cid = ctxClinicId ?? cachedClinicIdRef.current;
+      let cid = cachedClinicIdRef.current;
+      if (cid == null) {
+        const { profile: p, clinicId: cidFromApi } = await fetchProfileAndResolveClinic();
+        cid = cidFromApi ?? resolveClinicId(p);
+        applyProfileToSession(p);
+        if (cid != null) {
+          cachedClinicIdRef.current = cid;
+        }
+      }
       if (cid == null) {
         setClinicId(null);
         setQueueRows([]);
@@ -112,9 +112,10 @@ export default function ReceptionistDashboard() {
       }
       setClinicId(cid);
       const day = queueDate;
-      const pack = await fetchClinicQueueSnapshot(cid, { queueDate: day });
-      const stats = pack?.stats || {};
-      const live = pack?.live || [];
+      const [stats, live] = await Promise.all([
+        fetchClinicStats(cid, day),
+        fetchClinicQueueLive(cid, { queueDate: day }),
+      ]);
       const nextMetrics = {
         total: stats?.total ?? 0,
         active: stats?.active ?? 0,
@@ -149,7 +150,7 @@ export default function ReceptionistDashboard() {
       hasFetchedOnceRef.current = true;
       setRefreshing(false);
     }
-  }, [queueDate, ctxClinicId, clinicProfileLoading]);
+  }, [queueDate]);
 
   useEffect(() => {
     refresh();
@@ -163,6 +164,11 @@ export default function ReceptionistDashboard() {
     };
     window.addEventListener('sehatnxt-session', onSession);
     return () => window.removeEventListener('sehatnxt-session', onSession);
+  }, [refresh]);
+
+  useEffect(() => {
+    const id = setInterval(refresh, 30_000);
+    return () => clearInterval(id);
   }, [refresh]);
 
   useEffect(

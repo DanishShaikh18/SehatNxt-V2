@@ -1,26 +1,20 @@
 "use client";
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ChevronDown,
   ChevronLeft,
   UserPlus,
-  Loader2,
+  CheckCircle2,
   X,
   UserCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getAccessToken } from '@/services/api';
-import { resolveClinicId, readPersistedClinicIdFromStorage } from '@/services/userProfile';
-import {
-  mergePageNavCache,
-  readPageNavCache,
-  writePageNavCache,
-  invalidatePageNavCache,
-  pageNavKeys,
-} from '@/lib/pageNavCache';
-import { postWalkIn, fetchAvailableSlots } from '@/services/clinicApi';
-import { useClinicData } from '@/context/GlobalDataContext';
+import { fetchUserProfile, resolveClinicId, readPersistedClinicIdFromStorage } from '@/services/userProfile';
+import { applyProfileToSession } from '@/lib/approvalPipeline';
+import { mergePageNavCache, readPageNavCache, pageNavKeys } from '@/lib/pageNavCache';
+import { fetchClinicMembers, postWalkIn } from '@/services/clinicApi';
 import { todayLocalYyyyMmDd, isUuidString } from '@/lib/dateLocal';
 import { getApiErrorDetail } from '@/lib/apiError';
 import { slotHasServerBreakFlag } from '@/lib/slotScheduledBreaks';
@@ -115,27 +109,43 @@ function TextInput({ value, onChange, placeholder, type = 'text' }) {
   );
 }
 
+function SuccessScreen() {
+  return (
+    <div className="flex min-h-[60vh] flex-col items-center justify-center gap-4 font-jakarta">
+      <div className="flex h-20 w-20 items-center justify-center rounded-full bg-emerald-100">
+        <CheckCircle2 className="h-10 w-10 text-emerald-600" strokeWidth={2} />
+      </div>
+      <h2 className="text-2xl font-[900] tracking-tight text-slate-900">Patient assigned!</h2>
+      <p className="text-sm text-slate-500">Redirecting to queue…</p>
+    </div>
+  );
+}
+
 export default function AssignPatient() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { isClinicOwner, isOwner, isReceptionist, role: roleFromCtx } = useUserRole();
-  const { currentUser: me, clinicId: ctxClinicId, members: clinicMembers, membersLoading } =
-    useClinicData();
-  const slotCache = useRef({});
 
+  const [me, setMe] = useState(null);
   /** Same stable id + session fallback as Queue Management so nav cache hits on return visits. */
   const clinicId = useMemo(() => {
-    const fromCtx = ctxClinicId;
     const fromProfile = me != null ? resolveClinicId(me) : null;
     const fromSession = readPersistedClinicIdFromStorage();
-    const raw = fromCtx ?? fromProfile ?? fromSession;
+    const raw = fromProfile ?? fromSession;
     return raw != null && raw !== '' ? String(raw) : null;
-  }, [me, ctxClinicId]);
+  }, [me]);
 
   const doctorListNavKey = clinicId ? pageNavKeys.queueClinicDoctorLists(clinicId) : null;
-  const assignDraftNavKey = clinicId ? pageNavKeys.assignPatientDraft(clinicId) : null;
-  const draftHydratedRef = useRef(false);
-  const prevDoctorIdRef = useRef('');
+
+  useEffect(() => {
+    if (!getAccessToken()) return;
+    fetchUserProfile()
+      .then((p) => {
+        setMe(p);
+        applyProfileToSession(p);
+      })
+      .catch(() => {});
+  }, []);
 
   const presetDoctorId = searchParams.get('doctorId') ?? '';
   const [doctorOptions, setDoctorOptions] = useState([]);
@@ -154,19 +164,6 @@ export default function AssignPatient() {
     }
   }, [presetDoctorId]);
 
-  const prefetchSelectedSlots = useCallback(async (docId, iso) => {
-    if (!docId || !clinicId || !iso) return;
-    const k = `${docId}_${iso}`;
-    if (slotCache.current[k]) return;
-    try {
-      const res = await fetchAvailableSlots(docId, iso, { clinicId });
-      const g = res?.grouped && typeof res.grouped === 'object' ? res.grouped : {};
-      slotCache.current[k] = g;
-    } catch {
-      /* best-effort prefetch */
-    }
-  }, [clinicId]);
-
   useEffect(() => {
     if (!getAccessToken() || !clinicId || !doctorListNavKey) return;
 
@@ -178,6 +175,7 @@ export default function AssignPatient() {
         me?.raw?.doctor_profile?.is_clinic_owner,
     );
     const receptionistEffective = isReceptionist || roleLower === 'receptionist';
+    /** Same clinic roster as Queue Management (members API for owner + receptionist). */
     const useClinicMembersRoster = ownerEffective || receptionistEffective;
     const staffDoctorOnly = roleLower === 'doctor' && !ownerEffective;
 
@@ -188,13 +186,7 @@ export default function AssignPatient() {
 
     const snap = readPageNavCache(doctorListNavKey);
     let cachedList = null;
-    if (useClinicMembersRoster && clinicMembers?.doctors?.length) {
-      cachedList = clinicMembers.doctors.map((d) => ({
-        id: String(d.id),
-        name: d.name,
-        spec: d.role || d.specialization || 'Doctor',
-      }));
-    } else if (useClinicMembersRoster && snap?.apiMembers?.doctors?.length) {
+    if (useClinicMembersRoster && snap?.apiMembers?.doctors?.length) {
       cachedList = snap.apiMembers.doctors.map((d) => ({
         id: String(d.id),
         name: d.name,
@@ -215,85 +207,65 @@ export default function AssignPatient() {
     if (cachedList?.length) {
       setDoctorOptions(cachedList);
       applyPresetOrDefault(cachedList);
-      setDoctorsLoading(false);
-    } else if (useClinicMembersRoster && membersLoading) {
-      setDoctorsLoading(true);
-    } else {
-      setDoctorsLoading(!cachedList?.length);
     }
+    setDoctorsLoading(!cachedList?.length);
 
-    if (staffDoctorOnly && me?.id) {
-      const list = [
-        {
-          id: String(me.id),
-          name: me.name || 'Me',
-          spec: me.raw?.doctor_profile?.specialization || 'Doctor',
-        },
-      ];
-      setDoctorOptions(list);
-      if (isUuidString(presetDoctorId) && list.some((d) => d.id === presetDoctorId)) {
-        setSelectedDoctorId(presetDoctorId);
-      } else {
-        setSelectedDoctorId(String(me.id));
-      }
-      setDoctorsLoading(false);
-      return;
-    }
+    const load = async () => {
+      try {
+        let list = [];
 
-    if (useClinicMembersRoster && clinicId) {
-      if (clinicMembers && Array.isArray(clinicMembers.doctors) && clinicMembers.doctors.length) {
-        if (doctorListNavKey) mergePageNavCache(doctorListNavKey, { apiMembers: clinicMembers });
-        const list = clinicMembers.doctors.map((d) => ({
-          id: String(d.id),
-          name: d.name,
-          spec: d.role || d.specialization || 'Doctor',
-        }));
-        setDoctorOptions(list);
-        applyPresetOrDefault(list);
-      } else if (!membersLoading) {
+        if (staffDoctorOnly && me?.id) {
+          list = [
+            {
+              id: String(me.id),
+              name: me.name || 'Me',
+              spec: me.raw?.doctor_profile?.specialization || 'Doctor',
+            },
+          ];
+          setDoctorOptions(list);
+          if (isUuidString(presetDoctorId) && list.some((d) => d.id === presetDoctorId)) {
+            setSelectedDoctorId(presetDoctorId);
+          } else {
+            setSelectedDoctorId(String(me.id));
+          }
+          return;
+        }
+
+        if (useClinicMembersRoster && clinicId) {
+          const data = await fetchClinicMembers(clinicId);
+          const raw = Array.isArray(data?.doctors) ? data.doctors : [];
+          list = raw.map((d) => ({
+            id: String(d.id),
+            name: d.name,
+            spec: d.role || d.specialization || 'Doctor',
+          }));
+          setDoctorOptions(list);
+          mergePageNavCache(doctorListNavKey, { apiMembers: data });
+          applyPresetOrDefault(list);
+          return;
+        }
+
         setDoctorOptions([]);
+      } catch (err) {
+        if (!cachedList?.length) {
+          toast.error(getApiErrorDetail(err, 'Could not load doctors'));
+        }
+      } finally {
+        setDoctorsLoading(false);
       }
-      setDoctorsLoading(membersLoading && !(clinicMembers?.doctors?.length > 0));
-      return;
-    }
+    };
 
-    setDoctorOptions([]);
-    setDoctorsLoading(false);
+    void load();
   }, [
     clinicId,
     doctorListNavKey,
     me,
-    clinicMembers,
-    membersLoading,
     isClinicOwner,
     isOwner,
     isReceptionist,
     roleFromCtx,
     applyPresetOrDefault,
   ]);
-
-  useEffect(() => {
-    if (!isUuidString(selectedDoctorId) || !clinicId || !selectedDate) return;
-    const timer = window.setTimeout(() => {
-      void prefetchSelectedSlots(selectedDoctorId, selectedDate);
-    }, 400);
-    return () => window.clearTimeout(timer);
-  }, [selectedDoctorId, selectedDate, clinicId, prefetchSelectedSlots]);
-
-  useEffect(() => {
-    if (!isUuidString(selectedDoctorId)) {
-      prevDoctorIdRef.current = selectedDoctorId;
-      return;
-    }
-    if (!draftHydratedRef.current) {
-      prevDoctorIdRef.current = selectedDoctorId;
-      return;
-    }
-    if (prevDoctorIdRef.current && prevDoctorIdRef.current !== selectedDoctorId) {
-      setSelectedDateIdx(0);
-    }
-    prevDoctorIdRef.current = selectedDoctorId;
-  }, [selectedDoctorId]);
 
   const selectedDoctor = useMemo(
     () => doctorOptions.find((d) => d.id === selectedDoctorId) ?? null,
@@ -327,69 +299,7 @@ export default function AssignPatient() {
   const [patientNotes, setPatientNotes] = useState('');
 
   const [submitting, setSubmitting] = useState(false);
-
-  useEffect(() => {
-    draftHydratedRef.current = false;
-    prevDoctorIdRef.current = '';
-  }, [assignDraftNavKey]);
-
-  useEffect(() => {
-    if (!assignDraftNavKey || draftHydratedRef.current) return;
-    const snap = readPageNavCache(assignDraftNavKey);
-    if (!snap) {
-      draftHydratedRef.current = true;
-      return;
-    }
-    if (isUuidString(snap.selectedDoctorId)) setSelectedDoctorId(String(snap.selectedDoctorId));
-    if (typeof snap.selectedDateIdx === 'number' && snap.selectedDateIdx >= 0 && snap.selectedDateIdx < dates.length) {
-      setSelectedDateIdx(snap.selectedDateIdx);
-    }
-    if (snap.dateScope === 'today' || snap.dateScope === 'week') {
-      setDateScope(snap.dateScope);
-    }
-    if (typeof snap.patientName === 'string') setPatientName(snap.patientName);
-    if (typeof snap.patientPhone === 'string') setPatientPhone(snap.patientPhone);
-    if (typeof snap.patientNotes === 'string') setPatientNotes(snap.patientNotes);
-    if (snap.selectedSlotId != null) setSelectedSlotId(snap.selectedSlotId);
-    if (snap.selectedSlotTime != null) setSelectedSlotTime(snap.selectedSlotTime);
-    if (typeof snap.selectedSlotDuration === 'number' && Number.isFinite(snap.selectedSlotDuration) && snap.selectedSlotDuration > 0) {
-      setSelectedSlotDuration(snap.selectedSlotDuration);
-    }
-    if (snap.warmSlots && typeof snap.warmSlots === 'object') {
-      for (const [k, grouped] of Object.entries(snap.warmSlots)) {
-        if (k && grouped && typeof grouped === 'object') {
-          slotCache.current[k] = grouped;
-        }
-      }
-    }
-    draftHydratedRef.current = true;
-  }, [assignDraftNavKey, dates.length]);
-
-  useEffect(() => {
-    if (!assignDraftNavKey) return;
-    writePageNavCache(assignDraftNavKey, {
-      selectedDoctorId,
-      selectedDateIdx,
-      dateScope,
-      selectedSlotId,
-      selectedSlotTime,
-      selectedSlotDuration,
-      patientName,
-      patientPhone,
-      patientNotes,
-    });
-  }, [
-    assignDraftNavKey,
-    selectedDoctorId,
-    selectedDateIdx,
-    dateScope,
-    selectedSlotId,
-    selectedSlotTime,
-    selectedSlotDuration,
-    patientName,
-    patientPhone,
-    patientNotes,
-  ]);
+  const [success, setSuccess] = useState(false);
 
   const canSubmit =
     patientName.trim().length > 0 &&
@@ -415,22 +325,17 @@ export default function AssignPatient() {
     }
     setSubmitting(true);
     try {
-      const result = await postWalkIn({
+      await postWalkIn({
         patient_name: patientName.trim(),
         patient_phone: patientPhone.trim(),
         doctor_id: selectedDoctorId,
         date: selectedDate,
         slot_id: selectedSlotId,
       });
-      const newToken = result?.data ?? result;
-      window.dispatchEvent(
-        new CustomEvent('sehatnxt-queue-changed', {
-          detail: { newToken },
-        }),
-      );
+      window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
+      setSuccess(true);
       toast.success(`${patientName.trim()} added to queue`);
-      if (assignDraftNavKey) invalidatePageNavCache(assignDraftNavKey);
-      navigate('/dashboard/queue');
+      setTimeout(() => navigate('/dashboard/queue'), 1800);
     } catch (err) {
       toast.error(getApiErrorDetail(err, 'Could not assign patient'));
     } finally {
@@ -453,6 +358,8 @@ export default function AssignPatient() {
       document.getElementById('assign-slot-board')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
   }, []);
+
+  if (success) return <SuccessScreen />;
 
   return (
     <div className="space-y-6 pb-32 font-jakarta">
@@ -635,7 +542,6 @@ export default function AssignPatient() {
                 selectedSlotId={selectedSlotId}
                 onPickAvailable={handleSlotPick}
                 clinicId={clinicId}
-                slotCacheRef={slotCache}
               />
             ) : (
               <div className="flex min-h-[200px] items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50">
@@ -693,17 +599,8 @@ export default function AssignPatient() {
               onClick={() => void handleAssign()}
               className="inline-flex items-center gap-2 rounded-2xl bg-[#2563eb] px-6 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {submitting ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  Assigning...
-                </>
-              ) : (
-                <>
-                  <UserPlus size={18} strokeWidth={2} />
-                  Assign new patient
-                </>
-              )}
+              <UserPlus size={18} strokeWidth={2} />
+              {submitting ? 'Assigning…' : 'Assign new patient'}
             </button>
           </div>
         </div>

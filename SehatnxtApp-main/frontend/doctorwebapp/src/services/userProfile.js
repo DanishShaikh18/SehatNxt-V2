@@ -2,12 +2,6 @@ import api from './api';
 import { setTokens } from './api';
 import { fetchMyClinic } from './clinicApi';
 import { LS } from '@/lib/approvalPipeline';
-import { getCache, clearCache } from '@/utils/cache';
-
-/** Same key as `GlobalDataProvider` bootstrap (`{ profile, clinicId }`, TTL). */
-const GLOBAL_ME_CACHE_KEY = 'global:staff:me';
-
-let profileGetInflight = null;
 
 /**
  * Contract: GET profile returns status, role, clinic_id, is_clinic_approved, etc.
@@ -164,33 +158,11 @@ export function resolveClinicId(profile) {
   return readPersistedClinicIdFromStorage();
 }
 
-/**
- * GET current user profile. Uses the same in-memory TTL cache as global bootstrap when available.
- * @param {{ force?: boolean }} [options] Pass `{ force: true }` after mutations or on approval polling.
- */
-export async function fetchUserProfile(options = {}) {
-  const force = options.force === true;
-  if (!force) {
-    const hit = getCache(GLOBAL_ME_CACHE_KEY);
-    if (hit?.profile) return hit.profile;
-    if (profileGetInflight) return profileGetInflight;
-  }
-
-  const run = (async () => {
-    const { data } = await api.get(PROFILE_PATH, {
-      params: force ? { _ts: Date.now() } : undefined,
-    });
-    return normalizeUserProfile(data);
-  })();
-
-  if (!force) {
-    profileGetInflight = run;
-    run.finally(() => {
-      profileGetInflight = null;
-    });
-  }
-
-  return run;
+export async function fetchUserProfile() {
+  const { data } = await api.get(PROFILE_PATH, {
+    params: { _ts: Date.now() },
+  });
+  return normalizeUserProfile(data);
 }
 
 /**
@@ -230,7 +202,7 @@ export async function fetchProfileAndResolveClinic() {
 
 export async function loginWithApi(email, password) {
   const path = import.meta.env.VITE_API_LOGIN_PATH || '/api/v1/auth/login';
-  const { data } = await api.post(path, { email, password }, { timeout: 20_000 });
+  const { data } = await api.post(path, { email, password });
   const payload = unwrapEnvelope(data) || {};
   const access = payload.access_token;
   const refresh = payload.refresh_token;
@@ -272,6 +244,5 @@ export async function patchMyProfile(body) {
   };
   Object.keys(payload).forEach((k) => payload[k] === undefined && delete payload[k]);
   const { data } = await api.patch(path, payload);
-  clearCache(GLOBAL_ME_CACHE_KEY);
   return unwrapEnvelope(data) ?? data;
 }

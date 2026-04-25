@@ -125,16 +125,9 @@ export default function Profile() {
         };
     try {
       await patchMyProfile(patch);
-      let serverProfile = null;
-      try {
-        serverProfile = await fetchUserProfile({ force: true });
-        setFromApi(serverProfile);
-      } catch {
-        /* still show local form state */
-      }
       writePageNavCache(pageNavKeys.profile(), {
         profile,
-        hasDoctorProfile: !!serverProfile?.raw?.doctor_profile,
+        hasDoctorProfile: !!fromApi?.raw?.doctor_profile,
       });
       toast.success('Profile synced with server');
       setSavedToast(true);
@@ -275,10 +268,6 @@ export default function Profile() {
                   onChange={update('avgTime')}
                   icon={<Clock size={18} />}
                   desc="Used for slot planning"
-                  type="number"
-                  min={1}
-                  max={120}
-                  step={1}
                 />
               </div>
             )}
@@ -293,7 +282,7 @@ export default function Profile() {
   );
 }
 
-function ProfileInput({ label, value, onChange, icon, desc, readOnly, type = 'text', min, max, step }) {
+function ProfileInput({ label, value, onChange, icon, desc, readOnly }) {
   return (
     <div className="space-y-2">
       <label className="ml-0.5 text-xs font-semibold text-slate-500">{label}</label>
@@ -305,10 +294,6 @@ function ProfileInput({ label, value, onChange, icon, desc, readOnly, type = 'te
         {icon && <span className="shrink-0 text-slate-400">{icon}</span>}
         <input
           className="min-w-0 flex-1 bg-transparent text-sm font-medium text-slate-800 outline-none placeholder:text-slate-400 read-only:cursor-not-allowed read-only:text-slate-600"
-          type={type}
-          min={min}
-          max={max}
-          step={step}
           value={value}
           onChange={onChange}
           readOnly={readOnly}
