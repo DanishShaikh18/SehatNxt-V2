@@ -230,7 +230,7 @@ export async function fetchProfileAndResolveClinic() {
 
 export async function loginWithApi(email, password) {
   const path = import.meta.env.VITE_API_LOGIN_PATH || '/api/v1/auth/login';
-  const { data } = await api.post(path, { email, password });
+  const { data } = await api.post(path, { email, password }, { timeout: 20_000 });
   const payload = unwrapEnvelope(data) || {};
   const access = payload.access_token;
   const refresh = payload.refresh_token;
