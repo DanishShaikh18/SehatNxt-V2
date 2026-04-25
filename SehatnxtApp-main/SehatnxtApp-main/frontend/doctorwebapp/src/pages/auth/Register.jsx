@@ -164,6 +164,11 @@ export default function Register() {
       toast.error('Add at least one degree (e.g., MBBS).');
       return;
     }
+    const avgConsultationTime = parseInt(formData.avgTime, 10);
+    if (Number.isNaN(avgConsultationTime) || avgConsultationTime < 1 || avgConsultationTime > 120) {
+      toast.error('Avg. consultation time must be between 1 and 120 minutes.');
+      return;
+    }
 
     try {
       await api.post('/api/v1/auth/register/doctor', {
@@ -177,7 +182,7 @@ export default function Register() {
         doctor_category: formData.category,
         specialization: formData.specialization.trim(),
         experience_years: experienceYears,
-        avg_consultation_time: parseInt(formData.avgTime, 10) || 15,
+        avg_consultation_time: avgConsultationTime,
         working_days: workingDays,
         daily_schedule,
       });
@@ -347,6 +352,9 @@ export default function Register() {
                     name="avgTime"
                     icon={<Clock className="h-4 w-4" />}
                     type="number"
+                    min={1}
+                    max={120}
+                    step={1}
                     value={formData.avgTime}
                     onChange={handleInputChange}
                     placeholder="15"

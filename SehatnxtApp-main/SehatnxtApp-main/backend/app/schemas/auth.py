@@ -25,7 +25,7 @@ class DoctorRegisterRequest(BaseModel):
     qualification: str
     specialization: str
     experience_years: int
-    avg_consultation_time: int = 15
+    avg_consultation_time: int = Field(15, ge=1, le=120)
     working_days: list[str] = []
     daily_schedule: list[ScheduleEntry] = []
 
@@ -87,5 +87,5 @@ class UserUpdateRequest(BaseModel):
     specialization: str | None = Field(None, max_length=255)
     qualification: str | None = Field(None, max_length=255)
     experience_years: int | None = Field(None, ge=0, le=80)
-    avg_consultation_time: int | None = Field(None, ge=5, le=120)
+    avg_consultation_time: int | None = Field(None, ge=1, le=120)
     bio: str | None = Field(None, max_length=2000)

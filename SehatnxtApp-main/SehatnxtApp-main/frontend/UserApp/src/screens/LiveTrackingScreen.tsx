@@ -117,6 +117,36 @@ type TrackingCtx = {
   myTokenNumber: number;
 };
 
+type RecentAction = {
+  id: string;
+  tokenNumber: number;
+  status: string;
+  atMs: number;
+};
+
+const TRACKED_RECENT_STATUSES = new Set(['arrived', 'in_consultation', 'completed']);
+
+function mergeRecentActions(prev: RecentAction[], nextAction: RecentAction): RecentAction[] {
+  // Avoid duplicate inserts for the same token+status when multiple payloads land quickly.
+  const dup = prev.find((a) => a.tokenNumber === nextAction.tokenNumber && a.status === nextAction.status);
+  if (dup && Math.abs(dup.atMs - nextAction.atMs) < 1500) return prev;
+  return [nextAction, ...prev].slice(0, 5);
+}
+
+function buildRecentSeed(tokens: QueueTokenRow[]): RecentAction[] {
+  return tokens
+    .filter((t) => TRACKED_RECENT_STATUSES.has(t.status))
+    .sort((a, b) => b.token_number - a.token_number)
+    .slice(0, 5)
+    .map((t, idx) => ({
+      id: `${t.id}-${t.status}-${idx}`,
+      tokenNumber: t.token_number,
+      status: t.status,
+      // Keep order stable for initial seed.
+      atMs: Date.now() - idx * 50,
+    }));
+}
+
 const LiveTrackingScreen = ({ navigation }: { navigation: { goBack: () => void } }) => {
   const insets = useSafeAreaInsets();
   const route = useRoute();
@@ -131,6 +161,7 @@ const LiveTrackingScreen = ({ navigation }: { navigation: { goBack: () => void }
   const [ctx, setCtx] = useState<TrackingCtx | null>(null);
   const [loadingCtx, setLoadingCtx] = useState(true);
   const [tokens, setTokens] = useState<QueueTokenRow[]>([]);
+  const [recentActions, setRecentActions] = useState<RecentAction[]>([]);
   const [loadingQueue, setLoadingQueue] = useState(true);
   const [wsConnected, setWsConnected] = useState(false);
   const [fetchErr, setFetchErr] = useState<string | null>(null);
@@ -203,9 +234,11 @@ const LiveTrackingScreen = ({ navigation }: { navigation: { goBack: () => void }
     try {
       const list = await getQueue(ctx.doctorId, ctx.queueDate);
       setTokens(list);
+      setRecentActions(buildRecentSeed(list));
     } catch {
       setFetchErr('Could not load queue. Pull to refresh from appointments later.');
       setTokens([]);
+      setRecentActions([]);
     } finally {
       setLoadingQueue(false);
     }
@@ -244,7 +277,43 @@ const LiveTrackingScreen = ({ navigation }: { navigation: { goBack: () => void }
         try {
           const msg = JSON.parse(ev.data as string) as { event?: string; data?: unknown };
           if (msg.event) {
-            setTokens((prev) => applyWsEvent(prev, msg.event!, msg.data));
+            setTokens((prev) => {
+              const next = applyWsEvent(prev, msg.event!, msg.data);
+              if (msg.event === 'status_changed') {
+                const row = msg.data as QueueTokenRow;
+                if (row?.token_number != null && TRACKED_RECENT_STATUSES.has(row.status)) {
+                  const prevRow = prev.find((t) => String(t.id) === String(row.id));
+                  if (!prevRow || prevRow.status !== row.status) {
+                    setRecentActions((p) =>
+                      mergeRecentActions(p, {
+                        id: `${row.id}-${row.status}-${Date.now()}`,
+                        tokenNumber: row.token_number,
+                        status: row.status,
+                        atMs: Date.now(),
+                      })
+                    );
+                  }
+                }
+              } else if (msg.event === 'snapshot') {
+                const prevMap = new Map(prev.map((t) => [String(t.id), t.status]));
+                const now = Date.now();
+                for (const row of next) {
+                  if (!TRACKED_RECENT_STATUSES.has(row.status)) continue;
+                  const oldStatus = prevMap.get(String(row.id));
+                  if (oldStatus !== row.status) {
+                    setRecentActions((p) =>
+                      mergeRecentActions(p, {
+                        id: `${row.id}-${row.status}-${now}`,
+                        tokenNumber: row.token_number,
+                        status: row.status,
+                        atMs: now,
+                      })
+                    );
+                  }
+                }
+              }
+              return next;
+            });
           }
         } catch {
           /* ignore malformed */
@@ -299,12 +368,6 @@ const LiveTrackingScreen = ({ navigation }: { navigation: { goBack: () => void }
   const appointmentDayDate = formatQueueDayDate(ctx?.queueDate ?? '');
   const opdDelayed = myTokenRow?.is_delayed === true;
   const delayMinutes = typeof myTokenRow?.delay_minutes === 'number' ? myTokenRow.delay_minutes : 0;
-
-  const quickUpdates = useMemo(() => {
-    return sorted
-      .filter((t) => t.status !== 'cancelled')
-      .slice(0, 6);
-  }, [sorted]);
 
   if (loadingCtx) {
     return (
@@ -505,15 +568,15 @@ const LiveTrackingScreen = ({ navigation }: { navigation: { goBack: () => void }
               <Text style={styles.updateHeaderTitle}>RECENT</Text>
             </View>
             <View style={styles.updateContent}>
-              {quickUpdates.map((u) => (
+              {recentActions.map((u) => (
                 <View key={u.id} style={styles.updateRow}>
-                  <Text style={styles.updateToken}>#{u.token_number}</Text>
+                  <Text style={styles.updateToken}>#{u.tokenNumber}</Text>
                   <Text style={[styles.updateStatus, { color: statusColor(u.status) }]} numberOfLines={1}>
                     {statusLabel(u.status)}
                   </Text>
                 </View>
               ))}
-              {quickUpdates.length === 0 ? (
+              {recentActions.length === 0 ? (
                 <Text style={styles.universalNote}>Updates appear as the queue moves.</Text>
               ) : null}
             </View>

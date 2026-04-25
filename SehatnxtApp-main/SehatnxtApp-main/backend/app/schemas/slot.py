@@ -9,5 +9,5 @@ class SlotGenerateRequest(BaseModel):
     date: date
     start_time: time
     end_time: time
-    slot_duration: int = Field(..., ge=5, le=120, description="Duration in minutes")
+    slot_duration: int = Field(..., ge=1, le=120, description="Duration in minutes")
     max_patients: int = Field(1, ge=1, le=50, description="Max patients per slot")

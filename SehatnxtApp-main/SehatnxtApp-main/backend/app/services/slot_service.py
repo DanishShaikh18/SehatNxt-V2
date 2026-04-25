@@ -198,7 +198,7 @@ async def _ensure_slots_from_profile(
             return
 
     duration_min = profile.avg_consultation_time or 15
-    duration_min = max(5, min(120, int(duration_min)))
+    duration_min = max(1, min(120, int(duration_min)))
 
     clinic_id = profile.clinic_id
     current = datetime.combine(target_date, start_t)
