@@ -121,14 +121,6 @@ function QueueSlotBoard({
     [doctorId, clinicId, slotCacheRef, sharedKey],
   );
 
-  /** Prefetch rolling week (today local +6) in parallel for snappy date switches. */
-  useEffect(() => {
-    if (!doctorId || !clinicId) return;
-    const t0 = todayLocalYyyyMmDd();
-    const dates = Array.from({ length: 7 }, (_, i) => addDaysIso(t0, i)).filter((iso) => iso !== queueDate);
-    void Promise.all(dates.map((iso) => loadSlots(iso, { silent: true }).catch(() => null)));
-  }, [doctorId, clinicId, loadSlots, queueDate]);
-
   useEffect(() => {
     if (!doctorId || !queueDate) {
       setGrouped(emptyGrouped());
@@ -152,23 +144,26 @@ function QueueSlotBoard({
       setLoadError(null);
     }
 
-    (async () => {
-      try {
-        const g = await loadSlots(queueDate);
-        if (cancelled || !g) return;
-        setGrouped(g);
-        setLoadError(null);
-      } catch (err) {
-        if (cancelled) return;
-        if (!cached) setGrouped(emptyGrouped());
-        setLoadError(getApiErrorDetail(err, 'Could not load slots'));
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
+    const debounceTimer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const g = await loadSlots(queueDate);
+          if (cancelled || !g) return;
+          setGrouped(g);
+          setLoadError(null);
+        } catch (err) {
+          if (cancelled) return;
+          if (!cached) setGrouped(emptyGrouped());
+          setLoadError(getApiErrorDetail(err, 'Could not load slots'));
+        } finally {
+          if (!cancelled) setLoading(false);
+        }
+      })();
+    }, 400);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(debounceTimer);
     };
   }, [doctorId, queueDate, clinicId, loadSlots, slotCacheRef, sharedKey]);
 

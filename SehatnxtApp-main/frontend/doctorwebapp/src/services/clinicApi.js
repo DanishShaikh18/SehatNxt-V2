@@ -3,6 +3,18 @@ import { applyBreakRowsToSlotsFlat } from '@/lib/slotScheduledBreaks';
 
 const clinicStatsInflight = new Map();
 
+async function fetchWithRetry(requestFn, retries = 3, backoff = 500) {
+  for (let i = 0; i < retries; i++) {
+    try {
+      return await requestFn();
+    } catch (err) {
+      if (i === retries - 1) throw err;
+      await new Promise((resolve) => setTimeout(resolve, backoff * (i + 1)));
+    }
+  }
+  return null;
+}
+
 /**
  * POST /api/v1/clinics/ — creator becomes clinic owner (Main Doctor).
  * Payload matches backend `ClinicCreateRequest`: name, address, phone, city, state, pincode.
@@ -367,8 +379,8 @@ function rebuildGroupedFromFlat(flat) {
  */
 export async function fetchAvailableSlots(doctorId, slotDateYyyyMmDd, options = {}) {
   const { clinicId } = options;
-  const { data } = await api.get(
-    `/api/v1/slots/${encodeURIComponent(doctorId)}/${slotDateYyyyMmDd}`,
+  const { data } = await fetchWithRetry(() =>
+    api.get(`/api/v1/slots/${encodeURIComponent(doctorId)}/${slotDateYyyyMmDd}`),
   );
   let normalized = normalizeSlotsResponse(data);
   const cid = clinicId != null && String(clinicId).trim() !== '' ? String(clinicId) : null;

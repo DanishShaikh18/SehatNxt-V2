@@ -10,6 +10,7 @@ import { clearAllCache } from '@/utils/cache';
 
 const ACCESS = 'sehatnxt_access_token';
 const REFRESH = 'sehatnxt_refresh_token';
+export const API_TIMEOUT_MS = 8000;
 
 // Helpers for Token Management
 export function getAccessToken() {
@@ -44,7 +45,7 @@ export const api = axios.create({
   headers: { 
     'Content-Type': 'application/json'
   },
-  timeout: 120000, // 2 minutes timeout for slow DBs
+  timeout: API_TIMEOUT_MS,
 });
 
 // Request Interceptor: Har request ke saath token bhejna
@@ -74,6 +75,7 @@ api.interceptors.response.use(
     const status = err.response?.status;
     const data = err.response?.data;
     const reqUrl = err.config?.url || '';
+    const isTimeout = err?.code === 'ECONNABORTED' || String(err?.message || '').toLowerCase().includes('timeout');
 
     // 401 Handling: Session expire hone par login pe bhejna
     if (status === 401) {
@@ -107,6 +109,13 @@ api.interceptors.response.use(
       status: status,
       message: err.message
     });
+
+    if (isTimeout) {
+      return Promise.reject({
+        code: 'REQUEST_TIMEOUT',
+        detail: 'Server timeout. Please try again.',
+      });
+    }
 
     return Promise.reject(err.response?.data?.error || err.response?.data || err);
   }

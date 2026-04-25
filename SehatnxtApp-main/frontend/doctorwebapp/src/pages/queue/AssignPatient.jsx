@@ -37,22 +37,6 @@ function initials(name = '') {
     .toUpperCase();
 }
 
-const SLOT_PERIODS = ['Morning', 'Afternoon', 'Evening', 'Night'];
-
-function emptySlotGrouped() {
-  return Object.fromEntries(SLOT_PERIODS.map((p) => [p, []]));
-}
-
-function addDaysIso(isoYyyyMmDd, deltaDays) {
-  const d = new Date(`${isoYyyyMmDd}T12:00:00`);
-  if (Number.isNaN(d.getTime())) return isoYyyyMmDd;
-  d.setDate(d.getDate() + deltaDays);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
-
 function getDatesAhead(count = 7) {
   const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const MONTHS = [
@@ -170,28 +154,18 @@ export default function AssignPatient() {
     }
   }, [presetDoctorId]);
 
-  const prefetchWeekSlots = useCallback(
-    async (docId) => {
-      if (!docId || !clinicId) return;
-      const t0 = todayLocalYyyyMmDd();
-      const dates = Array.from({ length: 7 }, (_, i) => addDaysIso(t0, i));
-      await Promise.all(
-        dates.map(async (iso) => {
-          const k = `${docId}_${iso}`;
-          if (slotCache.current[k]) return;
-          try {
-            const res = await fetchAvailableSlots(docId, iso, { clinicId });
-            const g =
-              res?.grouped && typeof res.grouped === 'object' ? res.grouped : emptySlotGrouped();
-            slotCache.current[k] = g;
-          } catch {
-            /* best-effort prefetch */
-          }
-        }),
-      );
-    },
-    [clinicId],
-  );
+  const prefetchSelectedSlots = useCallback(async (docId, iso) => {
+    if (!docId || !clinicId || !iso) return;
+    const k = `${docId}_${iso}`;
+    if (slotCache.current[k]) return;
+    try {
+      const res = await fetchAvailableSlots(docId, iso, { clinicId });
+      const g = res?.grouped && typeof res.grouped === 'object' ? res.grouped : {};
+      slotCache.current[k] = g;
+    } catch {
+      /* best-effort prefetch */
+    }
+  }, [clinicId]);
 
   useEffect(() => {
     if (!getAccessToken() || !clinicId || !doctorListNavKey) return;
@@ -299,9 +273,12 @@ export default function AssignPatient() {
   ]);
 
   useEffect(() => {
-    if (!isUuidString(selectedDoctorId) || !clinicId) return;
-    void prefetchWeekSlots(selectedDoctorId);
-  }, [selectedDoctorId, clinicId, prefetchWeekSlots]);
+    if (!isUuidString(selectedDoctorId) || !clinicId || !selectedDate) return;
+    const timer = window.setTimeout(() => {
+      void prefetchSelectedSlots(selectedDoctorId, selectedDate);
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [selectedDoctorId, selectedDate, clinicId, prefetchSelectedSlots]);
 
   useEffect(() => {
     if (!isUuidString(selectedDoctorId)) {
