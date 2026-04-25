@@ -86,43 +86,6 @@ function rowIsFollowUp(row) {
   return v === true || v === 'true' || v === 't' || v === 1 || v === '1';
 }
 
-/** While server/SSE may still echo stale rows, keep optimistic copies for ids in `pending`. */
-function mergeLiveRowsWithPending(prev, next, pending) {
-  if (!pending?.size) return next;
-  const prevById = new Map((prev || []).map((r) => [String(r.id), r]));
-  const out = [];
-  for (const t of next || []) {
-    const tid = String(t.id);
-    if (pending.has(tid)) {
-      const old = prevById.get(tid);
-      if (old) out.push(old);
-      continue;
-    }
-    out.push(t);
-  }
-  return out;
-}
-
-function mergeCompletedWithPending(prev, next, pending) {
-  if (!pending?.size) return next;
-  const nextList = Array.isArray(next) ? next : [];
-  const pick = new Map();
-  for (const row of prev || []) {
-    const id = String(row.id);
-    if (pending.has(id)) pick.set(id, row);
-  }
-  const merged = nextList.map((r) => {
-    const id = String(r.id);
-    const optimistic = pick.get(id);
-    return optimistic ? { ...r, ...optimistic } : r;
-  });
-  const nextIds = new Set(nextList.map((r) => String(r.id)));
-  for (const [id, row] of pick) {
-    if (!nextIds.has(id)) merged.unshift(row);
-  }
-  return merged;
-}
-
 export default function QueueManagement() {
   const { isDoctor, isOwner, isReceptionist } = useUserRole();
   const cache = useQueueManagementCache();
@@ -670,38 +633,11 @@ export default function QueueManagement() {
     }
   };
 
-  const mergeReorderIntoRow = (row, res) => {
-    if (!res || typeof res !== 'object') return row;
-    const next = { ...row };
-    const st = res.slot_start_time ?? res.slotStartTime;
-    const en = res.slot_end_time ?? res.slotEndTime;
-    const sid = res.slot_id ?? res.slotId;
-    if (sid != null) next.slot_id = String(sid);
-    if (st != null) {
-      const raw = String(st);
-      next.slot_start_time = raw.includes('T') ? formatTime12(raw) : raw.slice(0, 5);
-    }
-    if (en != null) {
-      const raw = String(en);
-      next.slot_end_time = raw.includes('T') ? formatTime12(raw) : raw.slice(0, 5);
-    }
-    return next;
-  };
-
   const runShift = async (tokenId) => {
     setActionBusyId(tokenId);
     try {
       const res = await reorderQueueToken(tokenId);
-<<<<<<< HEAD
       void refreshQueueData('background');
-=======
-      setLiveRows((rows) =>
-        rows.map((r) => (sameTokenId(r.id, tokenId) ? mergeReorderIntoRow(r, res) : r)),
-      );
-      schedulePendingUnlock(tid);
-      window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-      maybeRefreshAfterMutation();
->>>>>>> parent of 62fe179 ( Cross-origin Supabase calls will still use OPTIONS preflight;.)
       const toTime = res?.slot_start_time ? ` to ${formatTime12(res.slot_start_time)}` : '';
       toast.success(`Token shifted${toTime}`);
     } catch (err) {
