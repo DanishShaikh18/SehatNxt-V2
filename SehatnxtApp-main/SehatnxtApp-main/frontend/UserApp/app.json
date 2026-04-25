@@ -2,6 +2,7 @@
   "expo": {
     "name": "Sehat Nxt",
     "slug": "sehatnxt-userapp",
+    "scheme": "sehatnxt",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/public/Sehatnxtlogo-app-icon.png",

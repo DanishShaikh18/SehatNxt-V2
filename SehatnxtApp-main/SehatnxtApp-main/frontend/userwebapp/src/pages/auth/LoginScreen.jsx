@@ -88,7 +88,11 @@ const LoginScreen = () => {
                 type={showPassword ? "text" : "password"}
                 onChange={(e) => setFormData({ ...formData, password: e.target.value })}
               />
-              <button type="button" onClick={() => setShowPassword(!showPassword)} className="text-slate-400 hover:text-[#4F8CFF] p-2">
+              <button
+                type="button"
+                onClick={() => setShowPassword(!showPassword)}
+                className="ml-2 h-8 w-8 shrink-0 grid place-items-center rounded-md text-slate-400 hover:text-[#4F8CFF]"
+              >
                 {showPassword ? <EyeOff size={20} /> : <Eye size={20} />}
               </button>
             </div>
