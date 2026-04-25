@@ -25,7 +25,8 @@ ENV PATH=/root/.local/bin:$PATH
 
 COPY . .
 
-# Run migrations then start the server
-CMD ["sh", "-c", "python -m alembic upgrade head && python scripts/seed_admin.py && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+COPY start.sh /start.sh
+RUN chmod +x /start.sh
+CMD ["/start.sh"]
 
 EXPOSE 8000

@@ -38,7 +38,12 @@ class Settings(BaseSettings):
     @classmethod
     def strip_database_url(cls, v: object) -> object:
         if isinstance(v, str):
-            return v.strip()
+            url = v.strip()
+            if url.startswith("postgresql://"):
+                return url.replace("postgresql://", "postgresql+asyncpg://", 1)
+            if url.startswith("postgres://"):
+                return url.replace("postgres://", "postgresql+asyncpg://", 1)
+            return url
         return v
 
 
