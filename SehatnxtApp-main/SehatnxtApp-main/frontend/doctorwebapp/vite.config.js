@@ -6,7 +6,7 @@ import react from '@vitejs/plugin-react';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // Bhai, yahan humne default target badal kar Railway kar diya hai
-const proxyTarget = process.env.VITE_PROXY_TARGET || 'https://sehat-nxt-backend-7vqsn.ondigitalocean.app';
+const proxyTarget = process.env.VITE_PROXY_TARGET || 'https://sehatnxt-zqzut.ondigitalocean.app';
 
 // https://vite.dev/config/
 export default defineConfig({

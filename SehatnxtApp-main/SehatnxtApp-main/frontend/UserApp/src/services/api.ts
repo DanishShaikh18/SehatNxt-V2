@@ -9,7 +9,7 @@ const API_ROOT =
   typeof process.env.EXPO_PUBLIC_API_URL === 'string' &&
   process.env.EXPO_PUBLIC_API_URL.trim() !== ''
     ? process.env.EXPO_PUBLIC_API_URL.trim().replace(/\/$/, '')
-    : 'https://sehat-nxt-backend-7vqsn.ondigitalocean.app';
+    : 'https://sehatnxt-zqzut.ondigitalocean.app';
 
 const API_BASE_URL = `${API_ROOT}/api/v1`;
 
