@@ -4,18 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from datetime import date, datetime, time, timezone
 from typing import Any
 from uuid import UUID
 
 import redis.asyncio as aioredis
-from sqlalchemy import select, and_, case, func as sa_func
+from sqlalchemy import select, and_, func as sa_func
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, selectinload
 
-from app.core.database import async_session_factory
 from app.core.ist_timezone import IST, now_ist
 from app.core.exceptions import (
     DoctorBusyError,
@@ -62,7 +60,6 @@ _DUPLICATE_BLOCKING_STATUSES: tuple[TokenStatus, ...] = (
 )
 
 _TOKEN_DAY_START = time(9, 0)
-logger = logging.getLogger(__name__)
 
 
 def _calculate_token_number_for_slot(slot_start: time, slot_duration_minutes: int | None) -> int:
@@ -194,7 +191,8 @@ async def book_token(
     slot.booked_count += 1
     await db.flush()
 
-    token_data = _token_to_dict(token, 15)
+    avg_time = await _get_avg_time(db, slot.doctor_id)
+    token_data = _token_to_dict(token, avg_time)
 
     # Sync to Redis and broadcast in parallel so WS subscribers (patient app) are not blocked on full snapshot rebuild.
     await asyncio.gather(
@@ -227,11 +225,11 @@ async def add_walkin_token(
     slot_id: UUID | None = None,
 ) -> dict[str, Any]:
     """Clinic staff adds a walk-in patient; optional slot links capacity to the schedule."""
-    clinic_id_task = _actor_clinic_id(db, actor)
-    doctor_profile_task = db.execute(select(Profile).where(Profile.id == doctor_id))
-    clinic_id, dres = await asyncio.gather(clinic_id_task, doctor_profile_task)
+    clinic_id = await _actor_clinic_id(db, actor)
     if clinic_id is None:
         raise InsufficientPermissionsError()
+
+    dres = await db.execute(select(Profile).where(Profile.id == doctor_id))
     target_dp = dres.scalar_one_or_none()
     if target_dp is None or target_dp.clinic_id != clinic_id:
         raise DoctorNotInClinicError()
@@ -287,53 +285,15 @@ async def add_walkin_token(
         slot.booked_count += 1
     await db.flush()
 
-    token_data = _token_to_dict(token, 15)
+    avg_time = await _get_avg_time(db, doctor_id)
+    token_data = _token_to_dict(token, avg_time)
 
-    _schedule_queue_side_effects(
-        redis,
-        doctor_id,
-        token_date,
-        "walkin_added",
-        token_data,
+    await asyncio.gather(
+        _broadcast_update(redis, doctor_id, token_date, "walkin_added", token_data),
+        _sync_queue_to_redis(db, redis, doctor_id, token_date),
     )
 
     return token_data
-
-
-def _dt_iso_utc(dt: datetime | None) -> str:
-    if dt is None:
-        return datetime.now(timezone.utc).isoformat()
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc).isoformat()
-    return dt.astimezone(timezone.utc).isoformat()
-
-
-def minimal_token_action_response(token: QueueToken, new_status: TokenStatus) -> dict[str, Any]:
-    """Small HTTP payload for PATCH status (full token still broadcast over Redis/WS)."""
-    tid = str(token.id)
-    if new_status == TokenStatus.arrived:
-        return {
-            "id": tid,
-            "status": "arrived",
-            "updated_at": _dt_iso_utc(token.check_in_time or token.updated_at),
-        }
-    if new_status == TokenStatus.in_consultation:
-        return {
-            "id": tid,
-            "status": "in_consultation",
-            "started_at": _dt_iso_utc(token.consultation_start_time or token.updated_at),
-        }
-    if new_status == TokenStatus.completed:
-        return {
-            "id": tid,
-            "status": "completed",
-            "completed_at": _dt_iso_utc(token.consultation_end_time or token.updated_at),
-        }
-    return {
-        "id": tid,
-        "status": new_status.value,
-        "updated_at": _dt_iso_utc(token.updated_at),
-    }
 
 
 # ──────────────────── Status transitions ────────────────────
@@ -401,17 +361,15 @@ async def update_token_status(
 
     await db.flush()
 
-    token_data = _token_to_dict(token, 15)
+    avg_time = await _get_avg_time(db, token.doctor_id)
+    token_data = _token_to_dict(token, avg_time)
 
-    _schedule_queue_side_effects(
-        redis,
-        token.doctor_id,
-        token.date,
-        "status_changed",
-        token_data,
+    await asyncio.gather(
+        _broadcast_update(redis, token.doctor_id, token.date, "status_changed", token_data),
+        _sync_queue_to_redis(db, redis, token.doctor_id, token.date),
     )
 
-    return minimal_token_action_response(token, new_status)
+    return token_data
 
 
 async def cancel_token(
@@ -437,15 +395,13 @@ async def cancel_token(
         token.slot.booked_count = max(0, (token.slot.booked_count or 0) - 1)
     await db.flush()
 
-    token_data = _token_to_dict(token, 15)
-    _schedule_queue_side_effects(
-        redis,
-        token.doctor_id,
-        token.date,
-        "token_cancelled",
-        token_data,
+    avg_time = await _get_avg_time(db, token.doctor_id)
+    token_data = _token_to_dict(token, avg_time)
+    await asyncio.gather(
+        _broadcast_update(redis, token.doctor_id, token.date, "token_cancelled", token_data),
+        _sync_queue_to_redis(db, redis, token.doctor_id, token.date),
     )
-    return {"id": str(token.id), "status": "cancelled"}
+    return token_data
 
 
 async def shift_token_to_next_available_slot(
@@ -504,17 +460,16 @@ async def shift_token_to_next_available_slot(
     token.token_number = _calculate_token_number_for_slot(next_slot.start_time, next_slot.slot_duration)
     token.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
     await db.flush()
+    await db.refresh(token, ["slot"])
 
-    token_data = _token_to_dict(token, 15)
+    avg_time = await _get_avg_time(db, token.doctor_id)
+    token_data = _token_to_dict(token, avg_time)
     token_data["previous_slot_id"] = str(current_slot.id) if current_slot.id else None
-    token_data["slot_start_time"] = next_slot.start_time.strftime("%H:%M") if next_slot.start_time else None
-    token_data["slot_end_time"] = next_slot.end_time.strftime("%H:%M") if next_slot.end_time else None
-    _schedule_queue_side_effects(
-        redis,
-        token.doctor_id,
-        token.date,
-        "token_shifted",
-        token_data,
+    token_data["slot_start_time"] = token.slot.start_time.strftime("%H:%M") if token.slot and token.slot.start_time else None
+    token_data["slot_end_time"] = token.slot.end_time.strftime("%H:%M") if token.slot and token.slot.end_time else None
+    await asyncio.gather(
+        _broadcast_update(redis, token.doctor_id, token.date, "token_shifted", token_data),
+        _sync_queue_to_redis(db, redis, token.doctor_id, token.date),
     )
     return token_data
 
@@ -593,57 +548,26 @@ def _format_slot_clock_12h(t: time) -> str:
     return f"{h12}:{m:02d} {ampm}"
 
 
-def _live_queue_token_dict(
-    token: QueueToken,
-    avg_time: int,
-    now: datetime,
-    *,
-    doctor_name: str | None = None,
-    clinic_name: str | None = None,
-    slot_start: time | None = None,
-    slot_end: time | None = None,
-) -> dict[str, Any]:
-    """Queue row for API/Redis/WS: base token fields plus clinic, doctor, slot time, and delay hint.
-
-    When ``doctor_name`` / ``clinic_name`` / ``slot_*`` are passed (from a JOIN), ORM relationships
-    are not required on ``token``.
-    """
+def _live_queue_token_dict(token: QueueToken, avg_time: int, now: datetime) -> dict[str, Any]:
+    """Queue row for API/Redis/WS: base token fields plus clinic, doctor, slot time, and delay hint."""
     d = _token_to_dict(token, avg_time)
-    dn = doctor_name
-    if dn is None and getattr(token, "doctor", None) is not None:
-        dn = token.doctor.full_name
-    if dn is not None:
-        d["doctor_name"] = dn
-
-    cn = clinic_name
-    if cn is None and getattr(token, "clinic", None) is not None:
-        cn = token.clinic.name
-    if cn is not None:
-        d["clinic_name"] = cn
-
-    st = slot_start
-    if st is None and token.slot is not None:
-        st = token.slot.start_time
-    en = slot_end
-    if en is None and token.slot is not None:
-        en = token.slot.end_time
-    if st is not None:
-        d["slot_start_time"] = st.strftime("%H:%M")
-    if en is not None:
-        d["slot_end_time"] = en.strftime("%H:%M")
+    if getattr(token, "doctor", None) is not None:
+        d["doctor_name"] = token.doctor.full_name
+    if getattr(token, "clinic", None) is not None:
+        d["clinic_name"] = token.clinic.name
 
     d["appointment_time"] = None
     delay_minutes = 0
 
-    if st is not None:
-        d["appointment_time"] = _format_slot_clock_12h(st)
-        sched_start = datetime.combine(token.date, st, tzinfo=IST)
+    if token.slot is not None and token.slot.start_time is not None:
+        d["appointment_time"] = _format_slot_clock_12h(token.slot.start_time)
+        sched_start = datetime.combine(token.date, token.slot.start_time, tzinfo=IST)
         if token.status in (TokenStatus.waiting, TokenStatus.arrived) and now > sched_start:
             delay_minutes = int((now - sched_start).total_seconds() // 60)
 
     d["delay_minutes"] = max(0, delay_minutes)
     d["is_delayed"] = bool(
-        st is not None
+        token.slot is not None
         and token.status in (TokenStatus.waiting, TokenStatus.arrived)
         and d["delay_minutes"] > _OPD_DELAY_BADGE_MINUTES
     )
@@ -655,12 +579,14 @@ async def get_queue(
     doctor_id: UUID,
     queue_date: date,
 ) -> list[dict[str, Any]]:
-    """Get the full queue for a doctor on a specific date (one JOIN round-trip + one avg map)."""
-    stmt = (
-        select(QueueToken, User.full_name, Clinic.name, Slot.start_time, Slot.end_time)
-        .join(User, User.id == QueueToken.doctor_id)
-        .outerjoin(Clinic, Clinic.id == QueueToken.clinic_id)
-        .outerjoin(Slot, Slot.id == QueueToken.slot_id)
+    """Get the full queue for a doctor on a specific date."""
+    result = await db.execute(
+        select(QueueToken)
+        .options(
+            selectinload(QueueToken.slot),
+            selectinload(QueueToken.doctor),
+            selectinload(QueueToken.clinic),
+        )
         .where(
             and_(
                 QueueToken.doctor_id == doctor_id,
@@ -669,25 +595,10 @@ async def get_queue(
         )
         .order_by(QueueToken.token_number)
     )
-    result = await db.execute(stmt)
-    rows = result.all()
-    avg_map = await _avg_consultation_map_for_doctors(db, {doctor_id})
-    av = avg_map.get(doctor_id, 15)
+    tokens = result.scalars().all()
+    avg_time = await _get_avg_time(db, doctor_id)
     now = now_ist()
-    out: list[dict[str, Any]] = []
-    for token, doctor_name, clinic_name, st, en in rows:
-        out.append(
-            _live_queue_token_dict(
-                token,
-                av,
-                now,
-                doctor_name=doctor_name,
-                clinic_name=clinic_name,
-                slot_start=st,
-                slot_end=en,
-            )
-        )
-    return out
+    return [_live_queue_token_dict(t, avg_time, now) for t in tokens]
 
 
 async def get_my_queue_today_snapshot(db: AsyncSession, doctor: User) -> dict[str, Any]:
@@ -775,7 +686,9 @@ async def list_patient_upcoming_tokens(
         ures = await db.execute(select(User.id, User.full_name).where(User.id.in_(doctor_ids)))
         doctor_names = {row[0]: row[1] for row in ures.all()}
 
-    avg_times = await _avg_consultation_map_for_doctors(db, doctor_ids)
+    avg_times: dict[UUID, int] = {}
+    for did in doctor_ids:
+        avg_times[did] = await _get_avg_time(db, did)
 
     out: list[dict[str, Any]] = []
     for t in filtered:
@@ -813,11 +726,12 @@ async def get_my_token(
     result = await db.execute(query)
     tokens = result.scalars().all()
 
-    doctor_ids = {t.doctor_id for t in tokens}
-    avg_map = await _avg_consultation_map_for_doctors(db, doctor_ids)
+    avg_times: dict[UUID, int] = {}
     tokens_data: list[dict[str, Any]] = []
     for t in tokens:
-        tokens_data.append(_token_to_dict(t, avg_map.get(t.doctor_id, 15)))
+        if t.doctor_id not in avg_times:
+            avg_times[t.doctor_id] = await _get_avg_time(db, t.doctor_id)
+        tokens_data.append(_token_to_dict(t, avg_times[t.doctor_id]))
     return tokens_data
 
 
@@ -833,54 +747,6 @@ async def _sync_queue_to_redis(
     queue = await get_queue(db, doctor_id, queue_date)
     key = f"queue:{doctor_id}:{queue_date.isoformat()}"
     await redis.set(key, json.dumps(queue, default=str), ex=48 * 3600)
-
-
-async def _sync_queue_to_redis_with_new_session(
-    redis: aioredis.Redis,
-    doctor_id: UUID,
-    queue_date: date,
-) -> None:
-    """Refresh Redis queue cache in an isolated DB session after request commit."""
-    # Retries absorb brief race with request transaction commit visibility.
-    for attempt in range(3):
-        try:
-            async with async_session_factory() as db:
-                await _sync_queue_to_redis(db, redis, doctor_id, queue_date)
-                await db.commit()
-            return
-        except Exception:
-            if attempt == 2:
-                logger.exception(
-                    "queue redis sync failed",
-                    extra={"doctor_id": str(doctor_id), "queue_date": queue_date.isoformat()},
-                )
-                return
-            await asyncio.sleep(0.15 * (attempt + 1))
-
-
-def _schedule_queue_side_effects(
-    redis: aioredis.Redis,
-    doctor_id: UUID,
-    queue_date: date,
-    event: str,
-    payload: dict[str, Any],
-) -> None:
-    """Keep mutation APIs fast; run Redis publish/cache sync asynchronously."""
-    async def _run() -> None:
-        try:
-            await _broadcast_update(redis, doctor_id, queue_date, event, payload)
-            await _sync_queue_to_redis_with_new_session(redis, doctor_id, queue_date)
-        except Exception:
-            logger.exception(
-                "queue side-effect task failed",
-                extra={
-                    "doctor_id": str(doctor_id),
-                    "queue_date": queue_date.isoformat(),
-                    "event": event,
-                },
-            )
-
-    asyncio.create_task(_run())
 
 
 async def _assert_may_access_clinic(db: AsyncSession, actor: User, clinic_id: UUID) -> None:
@@ -905,93 +771,6 @@ _ACTIVE_STATUSES = (
 )
 
 
-def _coerce_avg_minutes(val) -> int:
-    if val is None:
-        return 15
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        return 15
-
-
-async def _avg_consultation_map_for_doctors(
-    db: AsyncSession, doctor_ids: set[UUID]
-) -> dict[UUID, int]:
-    """One query for all doctors (avoids N round-trips per queue payload)."""
-    if not doctor_ids:
-        return {}
-    res = await db.execute(
-        select(Profile.id, Profile.avg_consultation_time).where(Profile.id.in_(doctor_ids))
-    )
-    out: dict[UUID, int] = {
-        row[0]: _coerce_avg_minutes(row[1]) for row in res.all()
-    }
-    for did in doctor_ids:
-        out.setdefault(did, 15)
-    return out
-
-
-async def _aggregate_queue_token_stats(
-    db: AsyncSession,
-    base_clause,
-) -> dict[str, int]:
-    """Total / active / completed / follow-up counts in a single DB round-trip."""
-    pending_expr = sa_func.coalesce(
-        sa_func.sum(
-            case(
-                (
-                    and_(
-                        QueueToken.status == TokenStatus.completed,
-                        QueueToken.is_follow_up.is_(True),
-                    ),
-                    1,
-                ),
-                else_=0,
-            )
-        ),
-        0,
-    )
-    stmt = select(
-        sa_func.count(QueueToken.id),
-        sa_func.coalesce(
-            sa_func.sum(case((QueueToken.status.in_(_ACTIVE_STATUSES), 1), else_=0)),
-            0,
-        ),
-        sa_func.coalesce(
-            sa_func.sum(case((QueueToken.status == TokenStatus.completed, 1), else_=0)),
-            0,
-        ),
-        pending_expr,
-    ).where(base_clause)
-    try:
-        row = (await db.execute(stmt)).one()
-        return {
-            "total": int(row[0] or 0),
-            "active": int(row[1] or 0),
-            "completed": int(row[2] or 0),
-            "pending_follow_ups": int(row[3] or 0),
-        }
-    except ProgrammingError:
-        stmt_simple = select(
-            sa_func.count(QueueToken.id),
-            sa_func.coalesce(
-                sa_func.sum(case((QueueToken.status.in_(_ACTIVE_STATUSES), 1), else_=0)),
-                0,
-            ),
-            sa_func.coalesce(
-                sa_func.sum(case((QueueToken.status == TokenStatus.completed, 1), else_=0)),
-                0,
-            ),
-        ).where(base_clause)
-        row2 = (await db.execute(stmt_simple)).one()
-        return {
-            "total": int(row2[0] or 0),
-            "active": int(row2[1] or 0),
-            "completed": int(row2[2] or 0),
-            "pending_follow_ups": 0,
-        }
-
-
 async def get_clinic_queue_stats(
     db: AsyncSession,
     actor: User,
@@ -1005,12 +784,47 @@ async def get_clinic_queue_stats(
     await _assert_may_access_clinic(db, actor, clinic_id)
 
     base = and_(QueueToken.clinic_id == clinic_id, QueueToken.date == queue_date)
-    agg = await _aggregate_queue_token_stats(db, base)
+    total = await db.scalar(select(sa_func.count()).select_from(QueueToken).where(base)) or 0
+    active = (
+        await db.scalar(
+            select(sa_func.count())
+            .select_from(QueueToken)
+            .where(and_(base, QueueToken.status.in_(_ACTIVE_STATUSES)))
+        )
+        or 0
+    )
+    completed = (
+        await db.scalar(
+            select(sa_func.count())
+            .select_from(QueueToken)
+            .where(and_(base, QueueToken.status == TokenStatus.completed))
+        )
+        or 0
+    )
+    # Source of truth for reception UI: queue_tokens (not only appointments row)
+    pending_follow_ups = 0
+    try:
+        pending_follow_ups = (
+            await db.scalar(
+                select(sa_func.count())
+                .select_from(QueueToken)
+                .where(
+                    and_(
+                        base,
+                        QueueToken.status == TokenStatus.completed,
+                        QueueToken.is_follow_up.is_(True),
+                    )
+                )
+            )
+            or 0
+        )
+    except ProgrammingError:
+        pending_follow_ups = 0
     return {
-        "total": agg["total"],
-        "active": agg["active"],
-        "completed": agg["completed"],
-        "pending_follow_ups": agg["pending_follow_ups"],
+        "total": int(total),
+        "active": int(active),
+        "completed": int(completed),
+        "pending_follow_ups": int(pending_follow_ups),
     }
 
 
@@ -1034,22 +848,62 @@ async def get_queue_stats(
     await _assert_may_access_clinic(db, actor, doc_clinic)
 
     base = and_(QueueToken.doctor_id == doctor_id, QueueToken.date == queue_date)
-    agg = await _aggregate_queue_token_stats(db, base)
+    total = await db.scalar(select(sa_func.count()).select_from(QueueToken).where(base)) or 0
+    active = (
+        await db.scalar(
+            select(sa_func.count())
+            .select_from(QueueToken)
+            .where(and_(base, QueueToken.status.in_(_ACTIVE_STATUSES)))
+        )
+        or 0
+    )
+    completed = (
+        await db.scalar(
+            select(sa_func.count())
+            .select_from(QueueToken)
+            .where(and_(base, QueueToken.status == TokenStatus.completed))
+        )
+        or 0
+    )
+    pending_follow_ups = 0
+    try:
+        pending_follow_ups = (
+            await db.scalar(
+                select(sa_func.count())
+                .select_from(QueueToken)
+                .where(
+                    and_(
+                        base,
+                        QueueToken.status == TokenStatus.completed,
+                        QueueToken.is_follow_up.is_(True),
+                    )
+                )
+            )
+            or 0
+        )
+    except ProgrammingError:
+        pending_follow_ups = 0
     return {
-        "total": agg["total"],
-        "active": agg["active"],
-        "completed": agg["completed"],
-        "pending_follow_ups": agg["pending_follow_ups"],
+        "total": int(total),
+        "active": int(active),
+        "completed": int(completed),
+        "pending_follow_ups": int(pending_follow_ups),
     }
 
 
-async def _fetch_clinic_queue_live_rows(
+async def get_clinic_queue_live(
     db: AsyncSession,
+    actor: User,
     clinic_id: UUID,
     queue_date: date,
     doctor_id: UUID | None,
 ) -> list[dict[str, Any]]:
-    """Live rows only (caller must enforce clinic access)."""
+    """Live tokens for dashboards; unknown clinic → []."""
+    cres = await db.execute(select(Clinic.id).where(Clinic.id == clinic_id))
+    if cres.scalar_one_or_none() is None:
+        return []
+    await _assert_may_access_clinic(db, actor, clinic_id)
+
     stmt = (
         select(QueueToken, User.full_name, Slot.start_time, Slot.end_time)
         .join(User, User.id == QueueToken.doctor_id)
@@ -1067,7 +921,9 @@ async def _fetch_clinic_queue_live_rows(
     rows = result.all()
 
     doctor_ids = {row[0].doctor_id for row in rows}
-    avg_map = await _avg_consultation_map_for_doctors(db, doctor_ids)
+    avg_map: dict[UUID, int] = {}
+    for did in doctor_ids:
+        avg_map[did] = await _get_avg_time(db, did)
 
     out: list[dict[str, Any]] = []
     for row in rows:
@@ -1083,29 +939,20 @@ async def _fetch_clinic_queue_live_rows(
     return out
 
 
-async def get_clinic_queue_live(
+async def get_clinic_queue_completed(
     db: AsyncSession,
     actor: User,
     clinic_id: UUID,
     queue_date: date,
     doctor_id: UUID | None,
+    follow_up_only: bool,
 ) -> list[dict[str, Any]]:
-    """Live tokens for dashboards; unknown clinic → []."""
+    """Completed tokens for clinic/day with patient display name (profile join)."""
     cres = await db.execute(select(Clinic.id).where(Clinic.id == clinic_id))
     if cres.scalar_one_or_none() is None:
         return []
     await _assert_may_access_clinic(db, actor, clinic_id)
-    return await _fetch_clinic_queue_live_rows(db, clinic_id, queue_date, doctor_id)
 
-
-async def _fetch_clinic_queue_completed_rows(
-    db: AsyncSession,
-    clinic_id: UUID,
-    queue_date: date,
-    doctor_id: UUID | None,
-    follow_up_only: bool,
-) -> list[dict[str, Any]]:
-    """Completed rows only (caller must enforce clinic access)."""
     PatientUser = aliased(User)
     stmt = (
         select(QueueToken, User.full_name, PatientUser.full_name, Slot.start_time, Slot.end_time)
@@ -1130,7 +977,9 @@ async def _fetch_clinic_queue_completed_rows(
     rows = result.all()
 
     doctor_ids = {row[0].doctor_id for row in rows}
-    avg_map = await _avg_consultation_map_for_doctors(db, doctor_ids)
+    avg_map: dict[UUID, int] = {}
+    for did in doctor_ids:
+        avg_map[did] = await _get_avg_time(db, did)
 
     out: list[dict[str, Any]] = []
     for row in rows:
@@ -1146,52 +995,6 @@ async def _fetch_clinic_queue_completed_rows(
         d["slot_end_time"] = slot_end.strftime("%H:%M") if slot_end else None
         out.append(d)
     return out
-
-
-async def get_clinic_queue_completed(
-    db: AsyncSession,
-    actor: User,
-    clinic_id: UUID,
-    queue_date: date,
-    doctor_id: UUID | None,
-    follow_up_only: bool,
-) -> list[dict[str, Any]]:
-    """Completed tokens for clinic/day with patient display name (profile join)."""
-    cres = await db.execute(select(Clinic.id).where(Clinic.id == clinic_id))
-    if cres.scalar_one_or_none() is None:
-        return []
-    await _assert_may_access_clinic(db, actor, clinic_id)
-    return await _fetch_clinic_queue_completed_rows(
-        db, clinic_id, queue_date, doctor_id, follow_up_only
-    )
-
-
-async def get_clinic_queue_page_bundle(
-    db: AsyncSession,
-    actor: User,
-    clinic_id: UUID,
-    queue_date: date,
-    follow_up_only: bool,
-) -> dict[str, Any]:
-    """One HTTP handler should use this: single clinic check, one DB session, fewer round-trips.
-
-    Cuts three separate API calls (stats + live + completed) that each paid NullPool connect cost.
-    """
-    cres = await db.execute(select(Clinic.id).where(Clinic.id == clinic_id))
-    if cres.scalar_one_or_none() is None:
-        return {
-            "stats": {"total": 0, "active": 0, "completed": 0, "pending_follow_ups": 0},
-            "live": [],
-            "completed": [],
-        }
-    await _assert_may_access_clinic(db, actor, clinic_id)
-    base = and_(QueueToken.clinic_id == clinic_id, QueueToken.date == queue_date)
-    stats = await _aggregate_queue_token_stats(db, base)
-    live = await _fetch_clinic_queue_live_rows(db, clinic_id, queue_date, None)
-    completed = await _fetch_clinic_queue_completed_rows(
-        db, clinic_id, queue_date, None, follow_up_only
-    )
-    return {"stats": stats, "live": live, "completed": completed}
 
 
 async def _broadcast_update(

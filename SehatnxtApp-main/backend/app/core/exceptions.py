@@ -176,15 +176,6 @@ class SlotNotFoundError(AppException):
         )
 
 
-class ScheduledBreakNotFoundError(AppException):
-    def __init__(self):
-        super().__init__(
-            status_code=status.HTTP_404_NOT_FOUND,
-            message="Scheduled break not found.",
-            error_code="SCHEDULED_BREAK_NOT_FOUND",
-        )
-
-
 class SlotFullError(AppException):
     def __init__(self):
         super().__init__(

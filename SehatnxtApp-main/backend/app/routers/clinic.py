@@ -1,21 +1,13 @@
 """Clinic router — create, search, join, members."""
 
-import asyncio
-import json
-import logging
-import time as pytime
 from datetime import date
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from fastapi.responses import StreamingResponse
-from jose import JWTError
+from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_settings
-from app.core.database import async_session_factory, get_db
-from app.core.dependencies import get_current_user, get_user_from_access_token_string, require_role
-from app.core.security import decode_token
+from app.core.database import get_db
+from app.core.dependencies import get_current_user, require_role
 from app.core.responses import success_response
 from app.models.user import User
 from app.schemas.clinic import (
@@ -30,17 +22,6 @@ from app.services.auth_service import build_me_response, enrich_me_response_with
 from app.services import appointment_service, clinic_service, queue_service, scheduled_break_service
 
 router = APIRouter(prefix="/api/v1/clinics", tags=["Clinics"])
-logger = logging.getLogger(__name__)
-
-
-def _sse_access_token_ok(raw: str | None) -> bool:
-    if not raw or not str(raw).strip():
-        return False
-    try:
-        payload = decode_token(str(raw).strip())
-    except JWTError:
-        return False
-    return payload.get("type") == "access" and bool(payload.get("sub"))
 
 
 @router.post("/", status_code=status.HTTP_201_CREATED)
@@ -117,113 +98,6 @@ async def clinic_queue_completed(
     return success_response(message="Completed queue.", data=data)
 
 
-@router.get("/{clinic_id}/queue/snapshot")
-async def clinic_queue_snapshot(
-    clinic_id: UUID,
-    queue_date: date | None = Query(None, description="Queue day (YYYY-MM-DD); defaults to today (IST)"),
-    follow_up_only: bool = Query(False, description="Only completed visits flagged for follow-up"),
-    actor: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Aggregate stats + live + completed in one response (one DB session — faster than three HTTP calls)."""
-    qd = queue_date or now_ist().date()
-    bundle = await queue_service.get_clinic_queue_page_bundle(
-        db, actor, clinic_id, qd, follow_up_only
-    )
-    appointments_today = await appointment_service.count_non_cancelled_for_clinic_on_date(
-        db, clinic_id, qd
-    )
-    stats_out = {**bundle["stats"], "appointments_today": appointments_today}
-    return success_response(
-        message="Queue snapshot.",
-        data={
-            "stats": stats_out,
-            "live": bundle["live"],
-            "completed": bundle["completed"],
-        },
-    )
-
-
-@router.get("/{clinic_id}/queue/stream")
-async def clinic_queue_stream(
-    request: Request,
-    clinic_id: UUID,
-    queue_date: date | None = Query(None, description="Queue day (YYYY-MM-DD); defaults to today (IST)"),
-    follow_up_only: bool = Query(False, description="Only completed visits flagged for follow-up"),
-    access_token: str = Query(
-        ...,
-        description="JWT access token (browser EventSource cannot send Authorization header)",
-    ),
-):
-    """Server-Sent Events: same payload as ``/queue/snapshot`` on each tick (see ``SSE_POLL_INTERVAL``)."""
-    if not _sse_access_token_ok(access_token):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid access token")
-
-    settings = get_settings()
-    interval_sec = max(0.4, settings.SSE_POLL_INTERVAL / 1000.0)
-    qd = queue_date or now_ist().date()
-    appointments_refresh_sec = max(8.0, interval_sec * 4)
-
-    async def event_generator():
-        # Resolve once; do not run auth query on every stream tick.
-        async with async_session_factory() as auth_db:
-            actor = await get_user_from_access_token_string(auth_db, access_token)
-        if actor is None:
-            yield f"event: stream_error\ndata: {json.dumps({'message': 'Unauthorized'})}\n\n"
-            return
-
-        cached_appointments_today: int | None = None
-        last_appointments_fetch_at = 0.0
-
-        try:
-            while True:
-                if await request.is_disconnected():
-                    break
-                try:
-                    # New session per tick; connection returns to pool before sleep.
-                    async with async_session_factory() as db:
-                        bundle = await queue_service.get_clinic_queue_page_bundle(
-                            db, actor, clinic_id, qd, follow_up_only
-                        )
-                        now_ts = pytime.monotonic()
-                        if (
-                            cached_appointments_today is None
-                            or (now_ts - last_appointments_fetch_at) >= appointments_refresh_sec
-                        ):
-                            cached_appointments_today = (
-                                await appointment_service.count_non_cancelled_for_clinic_on_date(
-                                    db, clinic_id, qd
-                                )
-                            )
-                            last_appointments_fetch_at = now_ts
-                        appointments_today = int(cached_appointments_today or 0)
-                        stats_out = {**bundle["stats"], "appointments_today": appointments_today}
-                        payload = {
-                            "stats": stats_out,
-                            "live": bundle["live"],
-                            "completed": bundle["completed"],
-                        }
-                    yield f"data: {json.dumps(payload, default=str)}\n\n"
-                except Exception:
-                    logger.exception("queue/stream tick failed")
-                    yield f"event: stream_error\ndata: {json.dumps({'message': 'stream_tick_failed'})}\n\n"
-                except asyncio.CancelledError:
-                    raise
-                await asyncio.sleep(interval_sec)
-        except asyncio.CancelledError:
-            raise
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache, no-transform",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
-
-
 @router.get("/search")
 async def search_clinics(
     q: str = Query("", description="Filter by name or city"),
@@ -282,19 +156,6 @@ async def list_scheduled_breaks_route(
     return success_response(message="Scheduled breaks.", data=result)
 
 
-@router.delete("/{clinic_id}/scheduled-breaks/{break_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_scheduled_break_route(
-    clinic_id: UUID,
-    break_id: UUID,
-    actor: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Remove a planned break window."""
-    await scheduled_break_service.delete_scheduled_break(db, actor, clinic_id, break_id)
-    await db.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
 @router.post("/join", status_code=status.HTTP_200_OK)
 async def join_clinic_route(
     data: ClinicJoinRequest,
@@ -323,13 +184,11 @@ async def join_clinic_by_code_route(
 @router.get("/{clinic_id}/members")
 async def clinic_members(
     clinic_id: UUID,
-    response: Response,
     actor: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """List doctors and receptionists (clinic owner only)."""
     result = await clinic_service.list_clinic_members(db, actor, clinic_id)
-    response.headers["Cache-Control"] = "private, max-age=300"
     return success_response(message="Members fetched.", data=result)
 
 
@@ -372,11 +231,9 @@ async def set_member_active(
 @router.get("/{clinic_id}")
 async def get_clinic(
     clinic_id: UUID,
-    response: Response,
     _user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Get clinic details by ID."""
     result = await clinic_service.get_clinic(db, clinic_id)
-    response.headers["Cache-Control"] = "private, max-age=600"
     return success_response(message="Clinic fetched.", data=result)
