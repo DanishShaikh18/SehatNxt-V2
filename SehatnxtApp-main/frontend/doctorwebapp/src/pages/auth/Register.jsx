@@ -347,6 +347,9 @@ export default function Register() {
                     name="avgTime"
                     icon={<Clock className="h-4 w-4" />}
                     type="number"
+                    min={1}
+                    max={120}
+                    step={1}
                     value={formData.avgTime}
                     onChange={handleInputChange}
                     placeholder="15"

@@ -99,6 +99,7 @@ export default function QueueManagement() {
   const abortRef = useRef(null);
   const pendingActionsRef = useRef(new Set());
   const pendingUnlockTimersRef = useRef(new Map());
+  const mutationRefreshTimerRef = useRef(null);
   const processingIdsRef = useRef(new Set());
   const completedFallbackFetchedRef = useRef(false);
   const slotCacheRef = useRef({});
@@ -423,7 +424,13 @@ export default function QueueManagement() {
   /** After row mutations: skip REST refresh when aggregate SSE is live (next tick confirms). */
   const maybeRefreshAfterMutation = useCallback(() => {
     if (filterDoctorId === 'all' && queueStreamConnectedRef.current) return;
-    void refreshQueueData('background');
+    if (mutationRefreshTimerRef.current != null) {
+      clearTimeout(mutationRefreshTimerRef.current);
+    }
+    mutationRefreshTimerRef.current = setTimeout(() => {
+      mutationRefreshTimerRef.current = null;
+      void refreshQueueData('background');
+    }, 350);
   }, [filterDoctorId, refreshQueueData]);
 
   useEffect(() => {
@@ -574,6 +581,10 @@ export default function QueueManagement() {
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      if (mutationRefreshTimerRef.current != null) {
+        clearTimeout(mutationRefreshTimerRef.current);
+        mutationRefreshTimerRef.current = null;
+      }
       for (const t of pendingUnlockTimersRef.current.values()) {
         clearTimeout(t);
       }

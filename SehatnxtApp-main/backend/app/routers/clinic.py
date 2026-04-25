@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import time as pytime
 from datetime import date
 from uuid import UUID
 
@@ -161,6 +162,7 @@ async def clinic_queue_stream(
     settings = get_settings()
     interval_sec = max(0.4, settings.SSE_POLL_INTERVAL / 1000.0)
     qd = queue_date or now_ist().date()
+    appointments_refresh_sec = max(8.0, interval_sec * 4)
 
     async def event_generator():
         # Resolve once; do not run auth query on every stream tick.
@@ -169,6 +171,9 @@ async def clinic_queue_stream(
         if actor is None:
             yield f"event: stream_error\ndata: {json.dumps({'message': 'Unauthorized'})}\n\n"
             return
+
+        cached_appointments_today: int | None = None
+        last_appointments_fetch_at = 0.0
 
         try:
             while True:
@@ -180,11 +185,18 @@ async def clinic_queue_stream(
                         bundle = await queue_service.get_clinic_queue_page_bundle(
                             db, actor, clinic_id, qd, follow_up_only
                         )
-                        appointments_today = (
-                            await appointment_service.count_non_cancelled_for_clinic_on_date(
-                                db, clinic_id, qd
+                        now_ts = pytime.monotonic()
+                        if (
+                            cached_appointments_today is None
+                            or (now_ts - last_appointments_fetch_at) >= appointments_refresh_sec
+                        ):
+                            cached_appointments_today = (
+                                await appointment_service.count_non_cancelled_for_clinic_on_date(
+                                    db, clinic_id, qd
+                                )
                             )
-                        )
+                            last_appointments_fetch_at = now_ts
+                        appointments_today = int(cached_appointments_today or 0)
                         stats_out = {**bundle["stats"], "appointments_today": appointments_today}
                         payload = {
                             "stats": stats_out,

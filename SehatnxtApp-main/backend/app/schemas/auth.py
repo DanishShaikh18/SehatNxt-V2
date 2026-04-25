@@ -87,5 +87,5 @@ class UserUpdateRequest(BaseModel):
     specialization: str | None = Field(None, max_length=255)
     qualification: str | None = Field(None, max_length=255)
     experience_years: int | None = Field(None, ge=0, le=80)
-    avg_consultation_time: int | None = Field(None, ge=5, le=120)
+    avg_consultation_time: int | None = Field(None, ge=1, le=120)
     bio: str | None = Field(None, max_length=2000)

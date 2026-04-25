@@ -194,8 +194,7 @@ async def book_token(
     slot.booked_count += 1
     await db.flush()
 
-    avg_time = await _get_avg_time(db, slot.doctor_id)
-    token_data = _token_to_dict(token, avg_time)
+    token_data = _token_to_dict(token, 15)
 
     # Sync to Redis and broadcast in parallel so WS subscribers (patient app) are not blocked on full snapshot rebuild.
     await asyncio.gather(
@@ -288,8 +287,7 @@ async def add_walkin_token(
         slot.booked_count += 1
     await db.flush()
 
-    avg_time = await _get_avg_time(db, doctor_id)
-    token_data = _token_to_dict(token, avg_time)
+    token_data = _token_to_dict(token, 15)
 
     _schedule_queue_side_effects(
         redis,
@@ -403,8 +401,7 @@ async def update_token_status(
 
     await db.flush()
 
-    avg_time = await _get_avg_time(db, token.doctor_id)
-    token_data = _token_to_dict(token, avg_time)
+    token_data = _token_to_dict(token, 15)
 
     _schedule_queue_side_effects(
         redis,
@@ -440,8 +437,7 @@ async def cancel_token(
         token.slot.booked_count = max(0, (token.slot.booked_count or 0) - 1)
     await db.flush()
 
-    avg_time = await _get_avg_time(db, token.doctor_id)
-    token_data = _token_to_dict(token, avg_time)
+    token_data = _token_to_dict(token, 15)
     _schedule_queue_side_effects(
         redis,
         token.doctor_id,
@@ -509,8 +505,7 @@ async def shift_token_to_next_available_slot(
     token.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
     await db.flush()
 
-    avg_time = await _get_avg_time(db, token.doctor_id)
-    token_data = _token_to_dict(token, avg_time)
+    token_data = _token_to_dict(token, 15)
     token_data["previous_slot_id"] = str(current_slot.id) if current_slot.id else None
     token_data["slot_start_time"] = next_slot.start_time.strftime("%H:%M") if next_slot.start_time else None
     token_data["slot_end_time"] = next_slot.end_time.strftime("%H:%M") if next_slot.end_time else None
