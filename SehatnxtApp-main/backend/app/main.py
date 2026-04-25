@@ -9,7 +9,7 @@ from fastapi import Depends, FastAPI, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import redis.exceptions as redis_exceptions
-from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 import uvicorn
@@ -66,14 +66,11 @@ origins = [
     "https://www.sehatnxt.com",
     "http://localhost:3000",
     "http://localhost:5173",
-    "http://localhost:5174",
-    "http://localhost:5175",
-    "https://sehatnxt-app.vercel.app",
-    "https://sehatnxt-admin.vercel.app",
-    "https://sehatnxt-user.vercel.app",
-    "https://sehatnxt.com",
+    "https://sehatnxt-app.vercel.app",  # Doctor Web App (Vercel)
+    "https://sehatnxt.com",             # Main Domain
     "https://api.sehatnxt.com",
-    "https://app.sehatnxt.com",
+    "https://app.sehatnxt.com", 
+    "https://www.sehatnxt.com",        # User / app domain (safe to add; does not remove other origins)
 ]
 
 app.add_middleware(
@@ -82,7 +79,6 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    max_age=86400,
 )
 
 # ──────────────────── Exception Handlers ────────────────────
@@ -106,27 +102,6 @@ async def redis_exception_handler(request: Request, exc: redis_exceptions.RedisE
             message="Auth/Session service temporarily unavailable (Redis).",
             error_code="REDIS_ERROR",
             detail=str(exc),
-        ),
-    )
-
-@app.exception_handler(DBAPIError)
-async def dbapi_exception_handler(request: Request, exc: DBAPIError):
-    if "ConnectionDoesNotExistError" in str(getattr(exc, "orig", exc)):
-        return JSONResponse(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            content=error_response(
-                message="Database connection lost, please retry.",
-                error_code="DATABASE_CONNECTION_LOST",
-                detail=str(getattr(exc, "orig", exc)),
-            ),
-        )
-    logger.exception("DBAPI Error")
-    return JSONResponse(
-        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        content=error_response(
-            message="Database connection error. Check Supabase status.",
-            error_code="DATABASE_ERROR",
-            detail=str(getattr(exc, "orig", exc)),
         ),
     )
 
