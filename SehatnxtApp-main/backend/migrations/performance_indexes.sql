@@ -11,3 +11,8 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_queue_doctor_date
 
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_queue_clinic_date
   ON queue_tokens (clinic_id, date);
+
+-- Helps fast slot-conflict checks (active tokens only).
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_queue_slot_active
+  ON queue_tokens (slot_id)
+  WHERE status <> 'cancelled';

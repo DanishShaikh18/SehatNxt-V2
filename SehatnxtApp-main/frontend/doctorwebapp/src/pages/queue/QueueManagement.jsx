@@ -100,7 +100,7 @@ export default function QueueManagement() {
   const pendingActionsRef = useRef(new Set());
   const pendingUnlockTimersRef = useRef(new Map());
   const processingIdsRef = useRef(new Set());
-  const completedFallbackDoneRef = useRef(false);
+  const completedFallbackFetchedRef = useRef(false);
   const slotCacheRef = useRef({});
   const [filterDoctorId, setFilterDoctorId] = useState('all');
   const [bookableDoctors, setBookableDoctors] = useState([]);
@@ -206,7 +206,7 @@ export default function QueueManagement() {
       const t = setTimeout(() => {
         pendingUnlockTimersRef.current.delete(id);
         pendingActionsRef.current.delete(id);
-      }, 3000);
+      }, 6000);
       pendingUnlockTimersRef.current.set(id, t);
     },
     [clearPendingUnlock],
@@ -224,7 +224,7 @@ export default function QueueManagement() {
     });
   }, []);
 
-  const isLoading = useCallback((id) => loadingTokenIds.has(String(id)), [loadingTokenIds]);
+  const isTokenLoading = useCallback((id) => loadingTokenIds.has(String(id)), [loadingTokenIds]);
 
   const refreshQueueData = useCallback(
     async (mode = 'foreground', opts = {}) => {
@@ -428,7 +428,7 @@ export default function QueueManagement() {
 
   useEffect(() => {
     pendingActionsRef.current.clear();
-    completedFallbackDoneRef.current = false;
+    completedFallbackFetchedRef.current = false;
     for (const t of pendingUnlockTimersRef.current.values()) {
       clearTimeout(t);
     }
@@ -501,8 +501,8 @@ export default function QueueManagement() {
         completedCount > 0 &&
         doctorOptions.some((d) => isUuid(d.id));
 
-      if (needDoctorQueueFallback && !completedFallbackDoneRef.current) {
-        completedFallbackDoneRef.current = true;
+      if (needDoctorQueueFallback && !completedFallbackFetchedRef.current) {
+        completedFallbackFetchedRef.current = true;
         const doctorIds = doctorOptions.map((d) => d.id).filter((id) => isUuid(id));
         try {
           let merged = await fetchCompletedQueueByDoctorQueues(queueDate, doctorIds);
@@ -541,7 +541,24 @@ export default function QueueManagement() {
   ]);
 
   useEffect(() => {
-    const onQueueChanged = () => {
+    const onQueueChanged = (e) => {
+      const newToken = e?.detail?.newToken;
+      if (newToken && newToken.id != null) {
+        setLiveRows((prev) => {
+          const exists = prev.some((r) => String(r.id) === String(newToken.id));
+          if (exists) return prev;
+          return [...prev, newToken];
+        });
+        setQueueStats((s) =>
+          s
+            ? {
+                ...s,
+                total: Number(s.total ?? 0) + 1,
+                active: Number(s.active ?? 0) + 1,
+              }
+            : s,
+        );
+      }
       if (filterDoctorAllRef.current && queueStreamConnectedRef.current) return;
       void refreshQueueData('background');
     };
@@ -569,18 +586,14 @@ export default function QueueManagement() {
     const loadSlots = async () => {
       if (!isUuid(filterDoctorId)) {
         setSlotBoard([]);
+        return;
+      }
+      const key = filterDoctorId + '_' + queueDate;
+      if (slotCacheRef.current[key]) {
+        setSlotBoard(slotCacheRef.current[key]);
         setSlotBoardLoading(false);
         return;
       }
-
-      const cacheKey = `${filterDoctorId}_${queueDate}`;
-      const cached = slotCacheRef.current[cacheKey];
-      if (cached) {
-        setSlotBoard(cached);
-        setSlotBoardLoading(false);
-        return;
-      }
-
       setSlotBoardLoading(true);
       try {
         const res = await fetchAvailableSlots(filterDoctorId, queueDate, { clinicId });
@@ -589,7 +602,7 @@ export default function QueueManagement() {
         const all = ['Morning', 'Afternoon', 'Evening', 'Night']
           .flatMap((p) => (Array.isArray(grouped[p]) ? grouped[p] : []))
           .sort((a, b) => String(a?.start_time || '').localeCompare(String(b?.start_time || '')));
-        slotCacheRef.current[cacheKey] = all;
+        slotCacheRef.current[key] = all;
         setSlotBoard(all);
       } catch {
         if (!cancelled) setSlotBoard([]);
@@ -604,14 +617,13 @@ export default function QueueManagement() {
   }, [filterDoctorId, queueDate, clinicId]);
 
   useEffect(() => {
-    if (!isUuid(filterDoctorId) || !clinicId || !queueDate) return;
-    const parts = queueDate.split('-').map(Number);
-    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return;
-    const [y0, m0, d0] = parts;
-    for (let i = 1; i <= 3; i += 1) {
-      const d = new Date(y0, m0 - 1, d0 + i);
-      const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-      const key = `${filterDoctorId}_${iso}`;
+    if (!isUuid(filterDoctorId) || !clinicId) return;
+    const today = new Date();
+    for (let i = 1; i <= 3; i++) {
+      const d = new Date(today);
+      d.setDate(today.getDate() + i);
+      const iso = d.toISOString().split('T')[0];
+      const key = filterDoctorId + '_' + iso;
       if (slotCacheRef.current[key]) continue;
       void fetchAvailableSlots(filterDoctorId, iso, { clinicId })
         .then((res) => {
@@ -623,7 +635,7 @@ export default function QueueManagement() {
         })
         .catch(() => {});
     }
-  }, [filterDoctorId, clinicId, queueDate]);
+  }, [filterDoctorId, clinicId]);
 
   if (isDoctor && !isOwner) {
     return <DoctorDashboard />;
@@ -1110,7 +1122,7 @@ export default function QueueManagement() {
                       {row.status === 'waiting' && (
                         <button
                           type="button"
-                          disabled={isLoading(row.id)}
+                          disabled={isTokenLoading(row.id)}
                           onClick={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
@@ -1118,7 +1130,7 @@ export default function QueueManagement() {
                           }}
                           className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                         >
-                          {isLoading(row.id) ? (
+                          {isTokenLoading(row.id) ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
                           ) : null}
                           Arrived
@@ -1127,7 +1139,7 @@ export default function QueueManagement() {
                       {canCancel(row.status) && (
                         <button
                           type="button"
-                          disabled={isLoading(row.id)}
+                          disabled={isTokenLoading(row.id)}
                           onClick={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
@@ -1135,7 +1147,7 @@ export default function QueueManagement() {
                           }}
                           className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
                         >
-                          {isLoading(row.id) ? (
+                          {isTokenLoading(row.id) ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
                           ) : null}
                           Cancel
@@ -1144,7 +1156,7 @@ export default function QueueManagement() {
                       {canShift(row.status) && (
                         <button
                           type="button"
-                          disabled={isLoading(row.id)}
+                          disabled={isTokenLoading(row.id)}
                           onClick={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
@@ -1152,7 +1164,7 @@ export default function QueueManagement() {
                           }}
                           className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                         >
-                          {isLoading(row.id) ? (
+                          {isTokenLoading(row.id) ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
                           ) : null}
                           Shift token
@@ -1161,7 +1173,7 @@ export default function QueueManagement() {
                       {canStart(row.status) && (
                         <button
                           type="button"
-                          disabled={isLoading(row.id)}
+                          disabled={isTokenLoading(row.id)}
                           onClick={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
@@ -1169,7 +1181,7 @@ export default function QueueManagement() {
                           }}
                           className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#2563eb] px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
                         >
-                          {isLoading(row.id) ? (
+                          {isTokenLoading(row.id) ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
                           ) : null}
                           Start consultation
@@ -1179,8 +1191,8 @@ export default function QueueManagement() {
                         <div className="min-w-[200px] max-w-[260px] shrink-0">
                           <EndConsultationSplit
                             compact
-                            disabled={isLoading(row.id)}
-                            busy={isLoading(row.id)}
+                            disabled={isTokenLoading(row.id)}
+                            busy={isTokenLoading(row.id)}
                             onEndNormal={() =>
                               runStatus(row.id, 'completed', { is_follow_up: false }, { rethrowError: true })
                             }

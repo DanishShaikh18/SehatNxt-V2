@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import date, datetime, time, timezone
 from typing import Any
 from uuid import UUID
@@ -14,6 +15,7 @@ from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, selectinload
 
+from app.core.database import async_session_factory
 from app.core.ist_timezone import IST, now_ist
 from app.core.exceptions import (
     DoctorBusyError,
@@ -60,6 +62,7 @@ _DUPLICATE_BLOCKING_STATUSES: tuple[TokenStatus, ...] = (
 )
 
 _TOKEN_DAY_START = time(9, 0)
+logger = logging.getLogger(__name__)
 
 
 def _calculate_token_number_for_slot(slot_start: time, slot_duration_minutes: int | None) -> int:
@@ -225,11 +228,11 @@ async def add_walkin_token(
     slot_id: UUID | None = None,
 ) -> dict[str, Any]:
     """Clinic staff adds a walk-in patient; optional slot links capacity to the schedule."""
-    clinic_id = await _actor_clinic_id(db, actor)
+    clinic_id_task = _actor_clinic_id(db, actor)
+    doctor_profile_task = db.execute(select(Profile).where(Profile.id == doctor_id))
+    clinic_id, dres = await asyncio.gather(clinic_id_task, doctor_profile_task)
     if clinic_id is None:
         raise InsufficientPermissionsError()
-
-    dres = await db.execute(select(Profile).where(Profile.id == doctor_id))
     target_dp = dres.scalar_one_or_none()
     if target_dp is None or target_dp.clinic_id != clinic_id:
         raise DoctorNotInClinicError()
@@ -288,9 +291,12 @@ async def add_walkin_token(
     avg_time = await _get_avg_time(db, doctor_id)
     token_data = _token_to_dict(token, avg_time)
 
-    await asyncio.gather(
-        _broadcast_update(redis, doctor_id, token_date, "walkin_added", token_data),
-        _sync_queue_to_redis(db, redis, doctor_id, token_date),
+    _schedule_queue_side_effects(
+        redis,
+        doctor_id,
+        token_date,
+        "walkin_added",
+        token_data,
     )
 
     return token_data
@@ -400,9 +406,12 @@ async def update_token_status(
     avg_time = await _get_avg_time(db, token.doctor_id)
     token_data = _token_to_dict(token, avg_time)
 
-    await asyncio.gather(
-        _broadcast_update(redis, token.doctor_id, token.date, "status_changed", token_data),
-        _sync_queue_to_redis(db, redis, token.doctor_id, token.date),
+    _schedule_queue_side_effects(
+        redis,
+        token.doctor_id,
+        token.date,
+        "status_changed",
+        token_data,
     )
 
     return minimal_token_action_response(token, new_status)
@@ -433,9 +442,12 @@ async def cancel_token(
 
     avg_time = await _get_avg_time(db, token.doctor_id)
     token_data = _token_to_dict(token, avg_time)
-    await asyncio.gather(
-        _broadcast_update(redis, token.doctor_id, token.date, "token_cancelled", token_data),
-        _sync_queue_to_redis(db, redis, token.doctor_id, token.date),
+    _schedule_queue_side_effects(
+        redis,
+        token.doctor_id,
+        token.date,
+        "token_cancelled",
+        token_data,
     )
     return {"id": str(token.id), "status": "cancelled"}
 
@@ -496,16 +508,18 @@ async def shift_token_to_next_available_slot(
     token.token_number = _calculate_token_number_for_slot(next_slot.start_time, next_slot.slot_duration)
     token.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
     await db.flush()
-    await db.refresh(token, ["slot"])
 
     avg_time = await _get_avg_time(db, token.doctor_id)
     token_data = _token_to_dict(token, avg_time)
     token_data["previous_slot_id"] = str(current_slot.id) if current_slot.id else None
-    token_data["slot_start_time"] = token.slot.start_time.strftime("%H:%M") if token.slot and token.slot.start_time else None
-    token_data["slot_end_time"] = token.slot.end_time.strftime("%H:%M") if token.slot and token.slot.end_time else None
-    await asyncio.gather(
-        _broadcast_update(redis, token.doctor_id, token.date, "token_shifted", token_data),
-        _sync_queue_to_redis(db, redis, token.doctor_id, token.date),
+    token_data["slot_start_time"] = next_slot.start_time.strftime("%H:%M") if next_slot.start_time else None
+    token_data["slot_end_time"] = next_slot.end_time.strftime("%H:%M") if next_slot.end_time else None
+    _schedule_queue_side_effects(
+        redis,
+        token.doctor_id,
+        token.date,
+        "token_shifted",
+        token_data,
     )
     return token_data
 
@@ -824,6 +838,54 @@ async def _sync_queue_to_redis(
     queue = await get_queue(db, doctor_id, queue_date)
     key = f"queue:{doctor_id}:{queue_date.isoformat()}"
     await redis.set(key, json.dumps(queue, default=str), ex=48 * 3600)
+
+
+async def _sync_queue_to_redis_with_new_session(
+    redis: aioredis.Redis,
+    doctor_id: UUID,
+    queue_date: date,
+) -> None:
+    """Refresh Redis queue cache in an isolated DB session after request commit."""
+    # Retries absorb brief race with request transaction commit visibility.
+    for attempt in range(3):
+        try:
+            async with async_session_factory() as db:
+                await _sync_queue_to_redis(db, redis, doctor_id, queue_date)
+                await db.commit()
+            return
+        except Exception:
+            if attempt == 2:
+                logger.exception(
+                    "queue redis sync failed",
+                    extra={"doctor_id": str(doctor_id), "queue_date": queue_date.isoformat()},
+                )
+                return
+            await asyncio.sleep(0.15 * (attempt + 1))
+
+
+def _schedule_queue_side_effects(
+    redis: aioredis.Redis,
+    doctor_id: UUID,
+    queue_date: date,
+    event: str,
+    payload: dict[str, Any],
+) -> None:
+    """Keep mutation APIs fast; run Redis publish/cache sync asynchronously."""
+    async def _run() -> None:
+        try:
+            await _broadcast_update(redis, doctor_id, queue_date, event, payload)
+            await _sync_queue_to_redis_with_new_session(redis, doctor_id, queue_date)
+        except Exception:
+            logger.exception(
+                "queue side-effect task failed",
+                extra={
+                    "doctor_id": str(doctor_id),
+                    "queue_date": queue_date.isoformat(),
+                    "event": event,
+                },
+            )
+
+    asyncio.create_task(_run())
 
 
 async def _assert_may_access_clinic(db: AsyncSession, actor: User, clinic_id: UUID) -> None:

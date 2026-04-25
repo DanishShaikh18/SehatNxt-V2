@@ -5,7 +5,7 @@ import {
   ChevronDown,
   ChevronLeft,
   UserPlus,
-  CheckCircle2,
+  Loader2,
   X,
   UserCircle,
 } from 'lucide-react';
@@ -122,18 +122,6 @@ function TextInput({ value, onChange, placeholder, type = 'text' }) {
       placeholder={placeholder}
       className="w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm font-medium text-slate-900 outline-none transition focus:border-blue-300 focus:ring-2 focus:ring-blue-100 placeholder:font-normal placeholder:text-slate-400"
     />
-  );
-}
-
-function SuccessScreen() {
-  return (
-    <div className="flex min-h-[60vh] flex-col items-center justify-center gap-4 font-jakarta">
-      <div className="flex h-20 w-20 items-center justify-center rounded-full bg-emerald-100">
-        <CheckCircle2 className="h-10 w-10 text-emerald-600" strokeWidth={2} />
-      </div>
-      <h2 className="text-2xl font-[900] tracking-tight text-slate-900">Patient assigned!</h2>
-      <p className="text-sm text-slate-500">Redirecting to queue…</p>
-    </div>
   );
 }
 
@@ -343,7 +331,6 @@ export default function AssignPatient() {
   const [patientNotes, setPatientNotes] = useState('');
 
   const [submitting, setSubmitting] = useState(false);
-  const [success, setSuccess] = useState(false);
 
   const canSubmit =
     patientName.trim().length > 0 &&
@@ -369,17 +356,21 @@ export default function AssignPatient() {
     }
     setSubmitting(true);
     try {
-      await postWalkIn({
+      const result = await postWalkIn({
         patient_name: patientName.trim(),
         patient_phone: patientPhone.trim(),
         doctor_id: selectedDoctorId,
         date: selectedDate,
         slot_id: selectedSlotId,
       });
-      window.dispatchEvent(new CustomEvent('sehatnxt-queue-changed'));
-      setSuccess(true);
+      const newToken = result?.data ?? result;
+      window.dispatchEvent(
+        new CustomEvent('sehatnxt-queue-changed', {
+          detail: { newToken },
+        }),
+      );
       toast.success(`${patientName.trim()} added to queue`);
-      setTimeout(() => navigate('/dashboard/queue'), 1800);
+      navigate('/dashboard/queue');
     } catch (err) {
       toast.error(getApiErrorDetail(err, 'Could not assign patient'));
     } finally {
@@ -402,8 +393,6 @@ export default function AssignPatient() {
       document.getElementById('assign-slot-board')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
   }, []);
-
-  if (success) return <SuccessScreen />;
 
   return (
     <div className="space-y-6 pb-32 font-jakarta">
@@ -644,8 +633,17 @@ export default function AssignPatient() {
               onClick={() => void handleAssign()}
               className="inline-flex items-center gap-2 rounded-2xl bg-[#2563eb] px-6 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <UserPlus size={18} strokeWidth={2} />
-              {submitting ? 'Assigning…' : 'Assign new patient'}
+              {submitting ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Assigning...
+                </>
+              ) : (
+                <>
+                  <UserPlus size={18} strokeWidth={2} />
+                  Assign new patient
+                </>
+              )}
             </button>
           </div>
         </div>
