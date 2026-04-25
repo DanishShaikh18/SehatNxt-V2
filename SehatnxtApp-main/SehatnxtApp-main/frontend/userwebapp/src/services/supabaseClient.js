@@ -6,6 +6,7 @@ const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
 export const supabase = supabaseUrl && supabaseAnonKey 
   ? createClient(supabaseUrl, supabaseAnonKey) 
   : { 
+      auth: {
         onAuthStateChange: () => ({
           data: {
             subscription: {
@@ -17,5 +18,5 @@ export const supabase = supabaseUrl && supabaseAnonKey
           console.warn('Missing VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY in your .env file.');
           return { data: null, error: new Error('Missing Supabase Config') };
         } 
-      } 
+      }
     };
