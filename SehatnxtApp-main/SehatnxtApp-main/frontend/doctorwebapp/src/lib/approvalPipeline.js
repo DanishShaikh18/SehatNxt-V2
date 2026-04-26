@@ -49,7 +49,7 @@ export function logoutDoctorSession() {
   localStorage.removeItem(LS.pending_clinic_joins);
   import('./pageNavCache')
     .then((m) => m.invalidateAllPageNavCaches())
-    .catch(() => {});
+    .catch(() => { });
   window.dispatchEvent(new Event('sehatnxt-session'));
 }
 
@@ -67,48 +67,75 @@ export function applyProfileToSession(profile) {
   if (!profile) return;
   const platform = !!(profile.is_platform_verified ?? profile.is_platform_approved);
   const clinicOk = !!profile.is_clinic_approved;
-  localStorage.setItem(LS.is_platform_verified, String(platform));
-  localStorage.setItem(LS.is_platform_approved, String(platform));
-  localStorage.setItem(LS.is_clinic_approved, String(clinicOk));
-  if (profile.clinic_id == null || profile.clinic_id === '') {
-    localStorage.removeItem(LS.clinic_id);
-  } else {
-    localStorage.setItem(LS.clinic_id, String(profile.clinic_id));
-  }
-
+  
+  const cidStr = profile.clinic_id != null && profile.clinic_id !== '' ? String(profile.clinic_id) : null;
   const isOwner = !!(profile.is_owner ?? profile.is_clinic_owner);
-  localStorage.setItem(LS.is_owner, String(isOwner));
-
   const staffActive =
     isOwner ||
     (profile.is_staff_active !== undefined && profile.is_staff_active !== null
       ? !!profile.is_staff_active
       : true);
-  localStorage.setItem(LS.is_staff_active, String(staffActive));
 
   let appRole = profile.role;
   if (profile.role === 'doctor' && profile.is_clinic_owner) {
     appRole = 'owner';
   }
+
+  const prevPlatform = localStorage.getItem(LS.is_platform_verified) === 'true';
+  const prevClinicOk = localStorage.getItem(LS.is_clinic_approved) === 'true';
+  const prevClinicId = localStorage.getItem(LS.clinic_id);
+  const prevOwner = localStorage.getItem(LS.is_owner) === 'true';
+  const prevStaffActive = localStorage.getItem(LS.is_staff_active) === 'true';
+  const prevRole = localStorage.getItem(LS.user_role);
+
+  let changed = false;
+  if (prevPlatform !== platform) changed = true;
+  if (prevClinicOk !== clinicOk) changed = true;
+  if (prevClinicId !== cidStr) changed = true;
+  if (prevOwner !== isOwner) changed = true;
+  if (prevStaffActive !== staffActive) changed = true;
+  if (appRole && prevRole !== appRole) changed = true;
+
+  localStorage.setItem(LS.is_platform_verified, String(platform));
+  localStorage.setItem(LS.is_platform_approved, String(platform));
+  localStorage.setItem(LS.is_clinic_approved, String(clinicOk));
+  
+  if (cidStr == null) {
+    localStorage.removeItem(LS.clinic_id);
+  } else {
+    localStorage.setItem(LS.clinic_id, cidStr);
+  }
+
+  localStorage.setItem(LS.is_owner, String(isOwner));
+  localStorage.setItem(LS.is_staff_active, String(staffActive));
+
   if (appRole) {
     localStorage.setItem(LS.user_role, appRole);
   }
 
   const prev = readUserData();
-  localStorage.setItem(
-    LS.user_data,
-    JSON.stringify({
-      ...prev,
-      id: profile.id ?? prev.id,
-      name: profile.name ?? prev.name,
-      email: profile.email ?? prev.email,
-      phone: profile.phone ?? prev.phone,
-      status: profile.status ?? prev.status,
-      is_platform_verified: platform,
-      is_clinic_approved: clinicOk,
-    })
-  );
-  window.dispatchEvent(new Event('sehatnxt-session'));
+  const nextData = {
+    ...prev,
+    id: profile.id ?? prev.id,
+    name: profile.name ?? prev.name,
+    email: profile.email ?? prev.email,
+    phone: profile.phone ?? prev.phone,
+    status: profile.status ?? prev.status,
+    is_platform_verified: platform,
+    is_clinic_approved: clinicOk,
+  };
+  
+  const prevDataStr = localStorage.getItem(LS.user_data);
+  const nextDataStr = JSON.stringify(nextData);
+  
+  if (prevDataStr !== nextDataStr) {
+    changed = true;
+    localStorage.setItem(LS.user_data, nextDataStr);
+  }
+
+  if (changed) {
+    window.dispatchEvent(new Event('sehatnxt-session'));
+  }
 }
 
 /**

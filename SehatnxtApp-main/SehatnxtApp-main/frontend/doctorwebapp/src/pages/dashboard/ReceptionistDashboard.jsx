@@ -5,12 +5,13 @@ import { toast } from 'sonner';
 import { getAccessToken } from '@/services/api';
 import { fetchProfileAndResolveClinic, resolveClinicId } from '@/services/userProfile';
 import { applyProfileToSession } from '@/lib/approvalPipeline';
-import {
   fetchClinicStats,
   fetchClinicQueueLive,
+  fetchClinicMembers,
   patchTokenStatus,
   reorderQueueToken,
   deleteToken,
+  queueWsUrl,
 } from '@/services/clinicApi';
 import { todayIsoLocal } from '@/lib/queueMetrics';
 import { getApiErrorDetail, isBenignDashboardDataError, isConnectionFailure } from '@/lib/apiError';
@@ -61,6 +62,10 @@ const ACTIVE = new Set(['waiting', 'arrived', 'in_consultation']);
 
 const ARRIVED_BUSY_MAX_MS = 900;
 
+function isUuidString(id) {
+  return typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id);
+}
+
 export default function ReceptionistDashboard() {
   const boot = useMemo(() => receptionistBoot(), []);
   const [clinicId, setClinicId] = useState(() => boot.snap?.clinicId ?? null);
@@ -72,6 +77,7 @@ export default function ReceptionistDashboard() {
   const [busyId, setBusyId] = useState(null);
   const [queueDate, setQueueDate] = useState(() => boot.snap?.queueDate ?? boot.day);
   const [refreshing, setRefreshing] = useState(false);
+  const [clinicDoctors, setClinicDoctors] = useState([]);
   /** Skip repeated profile/clinic resolve on 30s poll once clinic id is known. */
   const cachedClinicIdRef = useRef(boot.snap?.clinicId ?? null);
   const hasFetchedOnceRef = useRef(!!boot.snap);
@@ -112,10 +118,15 @@ export default function ReceptionistDashboard() {
       }
       setClinicId(cid);
       const day = queueDate;
-      const [stats, live] = await Promise.all([
+      const [stats, live, membersData] = await Promise.all([
         fetchClinicStats(cid, day),
         fetchClinicQueueLive(cid, { queueDate: day }),
+        clinicDoctors.length === 0 ? fetchClinicMembers(cid).catch(() => null) : Promise.resolve(null),
       ]);
+      
+      if (membersData?.doctors) {
+        setClinicDoctors(membersData.doctors.filter(d => isUuidString(d.id)));
+      }
       const nextMetrics = {
         total: stats?.total ?? 0,
         active: stats?.active ?? 0,
@@ -167,9 +178,45 @@ export default function ReceptionistDashboard() {
   }, [refresh]);
 
   useEffect(() => {
-    const id = setInterval(refresh, 30_000);
-    return () => clearInterval(id);
-  }, [refresh]);
+    let cancelled = false;
+    const wsRef = { debouncer: null, sockets: [] };
+    
+    if (clinicDoctors.length === 0 || !clinicId) return;
+
+    const connectSockets = () => {
+      wsRef.sockets.forEach((ws) => {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close();
+      });
+      wsRef.sockets = [];
+
+      clinicDoctors.forEach((doc) => {
+        if (!isUuidString(doc.id)) return;
+        try {
+          const url = queueWsUrl(doc.id, queueDate);
+          const ws = new WebSocket(url);
+          ws.onmessage = () => {
+            if (wsRef.debouncer) clearTimeout(wsRef.debouncer);
+            wsRef.debouncer = setTimeout(() => {
+              wsRef.debouncer = null;
+              void refresh();
+            }, 300);
+          };
+          ws.onerror = () => {};
+          wsRef.sockets.push(ws);
+        } catch {}
+      });
+    };
+
+    connectSockets();
+
+    return () => {
+      cancelled = true;
+      if (wsRef.debouncer) clearTimeout(wsRef.debouncer);
+      wsRef.sockets.forEach((ws) => {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close();
+      });
+    };
+  }, [clinicDoctors, queueDate, clinicId, refresh]);
 
   useEffect(
     () => () => {

@@ -35,6 +35,7 @@ import {
   fetchQueueStats,
   reorderQueueToken,
   deleteToken,
+  queueWsUrl,
 } from '@/services/clinicApi';
 import { useDashboardData } from '@/hooks/useDashboardData';
 import { followupsToCompletedRows } from '@/lib/dashboardRpcMap';
@@ -446,6 +447,56 @@ export default function QueueManagement() {
       void loadBookable();
     }
   }, [canReadClinicRoster, clinicId, loadApiMembers, loadBookable]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const wsRef = { debouncer: null, sockets: [] };
+    
+    if (isSupabaseConfigured) return;
+
+    const connectSockets = () => {
+      wsRef.sockets.forEach((ws) => {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close();
+        }
+      });
+      wsRef.sockets = [];
+
+      const docIds = filterDoctorId === 'all'
+        ? doctorOptions.map((d) => d.id).filter(isUuidString)
+        : [filterDoctorId].filter(isUuidString);
+
+      docIds.forEach((id) => {
+        try {
+          const url = queueWsUrl(id, queueDate);
+          const ws = new WebSocket(url);
+          ws.onmessage = () => {
+            if (wsRef.debouncer) clearTimeout(wsRef.debouncer);
+            wsRef.debouncer = setTimeout(() => {
+              wsRef.debouncer = null;
+              void refreshQueueData('background');
+            }, 300);
+          };
+          ws.onerror = () => {};
+          wsRef.sockets.push(ws);
+        } catch {
+          /* ignore ws init err */
+        }
+      });
+    };
+
+    connectSockets();
+
+    return () => {
+      cancelled = true;
+      if (wsRef.debouncer) clearTimeout(wsRef.debouncer);
+      wsRef.sockets.forEach((ws) => {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close();
+        }
+      });
+    };
+  }, [filterDoctorId, doctorOptions, queueDate, refreshQueueData]);
 
   useEffect(() => {
     return () => {

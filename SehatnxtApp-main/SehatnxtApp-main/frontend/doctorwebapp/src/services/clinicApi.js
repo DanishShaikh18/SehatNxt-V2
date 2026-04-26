@@ -331,21 +331,24 @@ function rebuildGroupedFromFlat(flat) {
  */
 export async function fetchAvailableSlots(doctorId, slotDateYyyyMmDd, options = {}) {
   const { clinicId } = options;
-  const { data } = await api.get(
-    `/api/v1/slots/${encodeURIComponent(doctorId)}/${slotDateYyyyMmDd}`,
-  );
-  let normalized = normalizeSlotsResponse(data);
   const cid = clinicId != null && String(clinicId).trim() !== '' ? String(clinicId) : null;
-  if (cid && doctorId && String(doctorId).toLowerCase() !== 'me') {
+  const fetchBreaks = cid && doctorId && String(doctorId).toLowerCase() !== 'me';
+
+  const [slotsRes, breaks] = await Promise.all([
+    api.get(`/api/v1/slots/${encodeURIComponent(doctorId)}/${slotDateYyyyMmDd}`),
+    fetchBreaks
+      ? fetchScheduledBreaks(cid, { breakDate: slotDateYyyyMmDd, doctorId }).catch(() => [])
+      : Promise.resolve([]),
+  ]);
+
+  let normalized = normalizeSlotsResponse(slotsRes.data);
+
+  if (fetchBreaks && breaks.length > 0) {
     try {
-      const breaks = await fetchScheduledBreaks(cid, {
-        breakDate: slotDateYyyyMmDd,
-        doctorId,
-      });
       const enrichedFlat = applyBreakRowsToSlotsFlat(normalized.flat || [], breaks);
       normalized = rebuildGroupedFromFlat(enrichedFlat);
     } catch {
-      /* keep server-only flags */
+      /* fallback to raw normalized data */
     }
   }
   return normalized;
@@ -358,4 +361,24 @@ export async function fetchAvailableSlots(doctorId, slotDateYyyyMmDd, options = 
 export async function postWalkIn(payload) {
   const { data } = await api.post('/api/v1/queue/walkin', payload);
   return data;
+}
+
+/** Construct the WebSocket URL for live queue updates. */
+export function queueWsUrl(doctorId, dateStr) {
+  const base = import.meta.env.VITE_API_BASE_URL?.replace(/\/$/, '') || '';
+  let url;
+  if (base) {
+    const u = new URL(base);
+    u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+    url = `${u.origin}/ws/queue/${doctorId}/${dateStr}`;
+  } else {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    url = `${proto}//${window.location.host}/ws/queue/${doctorId}/${dateStr}`;
+  }
+  const token = localStorage.getItem('sehatnxt_access_token');
+  if (token) {
+    const joiner = url.includes('?') ? '&' : '?';
+    url = `${url}${joiner}token=${encodeURIComponent(token)}`;
+  }
+  return url;
 }

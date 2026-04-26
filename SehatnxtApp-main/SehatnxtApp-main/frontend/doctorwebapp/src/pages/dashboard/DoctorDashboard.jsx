@@ -11,6 +11,7 @@ import {
   patchTokenStatus,
   reorderQueueToken,
   deleteToken,
+  queueWsUrl,
 } from '@/services/clinicApi';
 import { isSupabaseConfigured } from '@/lib/supabaseClient';
 import { getApiErrorDetail } from '@/lib/apiError';
@@ -27,24 +28,6 @@ function todayIso() {
   return new Date().toISOString().slice(0, 10);
 }
 
-function queueWsUrl(doctorId, dateStr) {
-  const base = import.meta.env.VITE_API_BASE_URL?.replace(/\/$/, '') || '';
-  let url;
-  if (base) {
-    const u = new URL(base);
-    u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
-    url = `${u.origin}/ws/queue/${doctorId}/${dateStr}`;
-  } else {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    url = `${proto}//${window.location.host}/ws/queue/${doctorId}/${dateStr}`;
-  }
-  const token = getAccessToken();
-  if (token) {
-    const joiner = url.includes('?') ? '&' : '?';
-    url = `${url}${joiner}token=${encodeURIComponent(token)}`;
-  }
-  return url;
-}
 
 function cloneDoctorSnapshot(s) {
   if (!s) return null;
