@@ -194,7 +194,12 @@ export default function ReceptionistDashboard() {
         try {
           const url = queueWsUrl(doc.id, queueDate);
           const ws = new WebSocket(url);
-          ws.onmessage = () => {
+          ws.onmessage = (event) => {
+            try {
+              const payload = JSON.parse(event.data);
+              if (payload.event === 'snapshot') return;
+            } catch (e) {}
+
             if (wsRef.debouncer) clearTimeout(wsRef.debouncer);
             wsRef.debouncer = setTimeout(() => {
               wsRef.debouncer = null;

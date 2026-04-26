@@ -119,11 +119,13 @@ export function useDashboardData(doctorId, date = new Date().toISOString().split
     };
   }, [doctorId, date, fetchData]);
 
+  const refetchCb = useCallback(() => fetchData({ soft: true }), [fetchData]);
+
   return {
     data,
     loading,
     refreshing,
     error,
-    refetch: () => fetchData({ soft: true }),
+    refetch: refetchCb,
   };
 }
