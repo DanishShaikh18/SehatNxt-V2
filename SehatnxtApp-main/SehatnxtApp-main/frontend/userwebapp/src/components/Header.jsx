@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Search, ChevronDown, MapPin, X, Loader2, Menu, Home, Calendar, User, ShieldCheck, FlaskConical, Pill, ArrowLeft, LifeBuoy } from 'lucide-react';
+import { Search, ChevronDown, MapPin, X, Loader2, Menu, Home, Calendar, User, ShieldCheck, FlaskConical, Pill, ArrowLeft, LifeBuoy, Video } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { fetchBrowseDoctors, bookableDoctorFromBrowse, clinicSummaryFromBrowse } from '../services/booking';
@@ -333,6 +333,11 @@ const Header = ({ variant = 'home', title = '', subtitle = '', showBack = false,
                 icon={<Calendar size={22} strokeWidth={2.5} />} 
                 label="Appointments" 
                 onClick={() => { setIsSidebarOpen(false); navigate('/appointments'); }} 
+              />
+              <SidebarItem 
+                icon={<Video size={22} strokeWidth={2.5} />} 
+                label="Online Consultations" 
+                onClick={() => { setIsSidebarOpen(false); navigate('/online-consultations'); }} 
               />
               <div className="w-[80%] mx-auto h-[1px] bg-slate-100 my-6" />
               

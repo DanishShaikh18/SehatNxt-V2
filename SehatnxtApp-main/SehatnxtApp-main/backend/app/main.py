@@ -20,7 +20,7 @@ from app.core.dependencies import get_current_user
 from app.core.exceptions import AppException
 from app.core.responses import error_response, success_response
 from app.models.user import User
-from app.routers import admin, appointments, auth, clinic, consultations, slot, queue
+from app.routers import admin, appointments, auth, clinic, consultations, slot, queue, online_consultation
 from app.services import clinic_service
 from app.services.auth_service import build_me_response, enrich_me_response_with_owned_clinic
 from app.websockets import queue_ws
@@ -185,6 +185,7 @@ app.include_router(consultations.router)
 app.include_router(clinic.router)
 app.include_router(slot.router)
 app.include_router(queue.router)
+app.include_router(online_consultation.router)
 app.include_router(queue_ws.router)
 
 # ──────────────────── Health Check ────────────────────

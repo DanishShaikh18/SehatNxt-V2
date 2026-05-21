@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     SLOT_TABLE_NAME: str = "queue_slots"
     SLOT_DATE_COLUMN: str = "slot_date"
 
+    # Daily.co API key for teleconsultation video room creation
+    DAILY_API_KEY: str = ""
+
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     @field_validator("DATABASE_URL", mode="before")

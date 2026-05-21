@@ -26,6 +26,9 @@ import CompleteProfileScreen from './pages/auth/CompleteProfileScreen';
 
 import ProtectedRoute from './components/ProtectedRoute';
 import AppInstallBanner from './components/AppInstallBanner';
+import OnlineConsultationsHome from './pages/OnlineConsultationsHome';
+import DoctorSlots from './pages/DoctorSlots';
+import MyOnlineAppointments from './pages/MyOnlineAppointments';
 
 export default function App() {
   return (
@@ -60,6 +63,9 @@ export default function App() {
               <Route path="/settings" element={<ProtectedRoute><SettingsScreen /></ProtectedRoute>} />
               <Route path="/coming-soon" element={<ProtectedRoute><ComingSoonScreen /></ProtectedRoute>} />
               <Route path="/help" element={<ProtectedRoute><HelpandSupport /></ProtectedRoute>} />
+              <Route path="/online-consultations" element={<ProtectedRoute><OnlineConsultationsHome /></ProtectedRoute>} />
+              <Route path="/online-consultations/:doctorId" element={<ProtectedRoute><DoctorSlots /></ProtectedRoute>} />
+              <Route path="/my-online-appointments" element={<ProtectedRoute><MyOnlineAppointments /></ProtectedRoute>} />
             </Routes>
           </main>
         </div>

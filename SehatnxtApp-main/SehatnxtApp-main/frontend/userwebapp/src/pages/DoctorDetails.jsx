@@ -8,6 +8,7 @@ import {
   ShieldCheck,
   CheckCircle,
   User as UserIcon,
+  Video,
 } from 'lucide-react';
 import {
   bookableDoctorFromBrowse,
@@ -15,7 +16,7 @@ import {
   fetchPublicDoctorById,
   getClinicById,
 } from '../services/booking';
-import { API_ROOT } from '../services/api';
+import apiService, { API_ROOT } from '../services/api';
 import Header from '../components/Header';
 
 function formatDailySchedule(raw) {
@@ -122,6 +123,26 @@ const DoctorDetailsScreen = () => {
       window.clearTimeout(t0);
     };
   }, [id, doctorFromNav]);
+
+  const [hasOnlineSlots, setHasOnlineSlots] = useState(false);
+
+  useEffect(() => {
+    if (!id) return;
+    let active = true;
+    (async () => {
+      try {
+        const slots = await apiService.get(`/online-slots/${id}`);
+        const list = Array.isArray(slots) ? slots : [];
+        const hasActive = list.some(s => s.is_active !== false && !s.is_booked);
+        if (active) setHasOnlineSlots(hasActive);
+      } catch (err) {
+        console.warn('Failed to load slots status:', err);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [id]);
 
   useEffect(() => {
     if (!doctor || !doctor.clinic_id) return;
@@ -251,6 +272,15 @@ const DoctorDetailsScreen = () => {
                     Verified doctor
                   </span>
                 </div>
+
+                {hasOnlineSlots && (
+                  <div className="flex flex-row items-center bg-blue-50 px-3 py-1.5 rounded-full mt-2 border border-blue-100 max-w-full">
+                    <Video size={14} className="text-blue-600 shrink-0 animate-pulse" />
+                    <span className="text-[10px] md:text-xs font-bold text-blue-800 ml-1.5 truncate">
+                      Available for Online Consultation
+                    </span>
+                  </div>
+                )}
               </div>
 
               {/* Stats — row with breathing room on mobile */}

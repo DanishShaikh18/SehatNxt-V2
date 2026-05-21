@@ -19,15 +19,9 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.execute(
-        sa.text(
-            """
-            ALTER TABLE clinics ADD COLUMN IF NOT EXISTS clinic_code VARCHAR(32);
-            ALTER TABLE clinics ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION;
-            ALTER TABLE clinics ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;
-            """
-        )
-    )
+    op.execute(sa.text("ALTER TABLE clinics ADD COLUMN IF NOT EXISTS clinic_code VARCHAR(32);"))
+    op.execute(sa.text("ALTER TABLE clinics ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION;"))
+    op.execute(sa.text("ALTER TABLE clinics ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;"))
     op.execute(sa.text("UPDATE clinics SET clinic_code = 'c-' || id::text WHERE clinic_code IS NULL"))
     op.execute(sa.text("ALTER TABLE clinics ALTER COLUMN clinic_code SET NOT NULL"))
     op.execute(

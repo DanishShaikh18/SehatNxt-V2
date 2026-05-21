@@ -23,6 +23,7 @@ import StaffPendingApproval from './pages/auth/StaffPendingApproval';
 import PlatformAdminLogin from './pages/admin/PlatformAdminLogin';
 import VerificationQueue from './pages/admin/VerificationQueue';
 import { AuthGate, GuestOnly } from '@/components/auth/RouteGuards';
+import DoctorOnlineConsultations from './pages/appointments/DoctorOnlineConsultations';
 
 function SettingsOrRedirect() {
   return <Settings />;
@@ -120,6 +121,9 @@ function App() {
               <Route path="add-patient" element={<Navigate to="/dashboard/patients/add" replace />} />
               <Route path="profile" element={<Profile />} />
               <Route path="settings" element={<SettingsOrRedirect />} />
+            </Route>
+            <Route path="/doctor" element={<DashboardLayout />}>
+              <Route path="online-consultations" element={<DoctorOnlineConsultations />} />
             </Route>
           </Route>
 

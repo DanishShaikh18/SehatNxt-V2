@@ -10,6 +10,7 @@ import {
   UserCircle,
   CalendarClock,
   Building2,
+  Video,
 } from 'lucide-react';
 import { clearSession } from '@/lib/approvalPipeline';
 import { useUserRole } from '@/context/UserRoleContext';
@@ -22,12 +23,14 @@ const IconMap = {
   UserCircle,
   CalendarClock,
   Building2,
+  Video,
 };
 
 function useLinkActive(to, { end, match }) {
   const { pathname } = useLocation();
   if (match === 'breaks') return pathname === '/dashboard/breaks' || pathname.startsWith('/dashboard/breaks/');
   if (match === 'clinic') return pathname === '/dashboard/clinic';
+  if (match === 'online-consultations') return pathname.startsWith('/doctor/online-consultations');
   if (match === 'patients') {
     return pathname.startsWith('/dashboard/patients') && pathname !== '/dashboard/patients/add';
   }
@@ -76,6 +79,7 @@ export default function Sidebar({ className }) {
         { label: 'Dashboard', to: '/dashboard', icon: 'LayoutDashboard', end: true },
         queueItem,
         ...breaksAndClinic,
+        { label: 'Online Consultations', to: '/doctor/online-consultations', icon: 'Video', match: 'online-consultations' },
         { label: 'Patients', to: '/dashboard/patients', icon: 'Users', match: 'patients' },
         { label: 'Profile', to: '/dashboard/profile', icon: 'UserCircle' },
         { label: 'Settings', to: '/dashboard/settings', icon: 'Settings' },
@@ -85,6 +89,7 @@ export default function Sidebar({ className }) {
       const base = [
         { label: 'Dashboard', to: '/dashboard', icon: 'LayoutDashboard', end: true },
         ...breaksAndClinic,
+        { label: 'Online Consultations', to: '/doctor/online-consultations', icon: 'Video', match: 'online-consultations' },
         { label: 'Patients', to: '/dashboard/patients', icon: 'Users', match: 'patients' },
         { label: 'Profile', to: '/dashboard/profile', icon: 'UserCircle' },
         { label: 'Settings', to: '/dashboard/settings', icon: 'Settings' },
@@ -94,7 +99,10 @@ export default function Sidebar({ className }) {
           { label: 'Dashboard', to: '/dashboard', icon: 'LayoutDashboard', end: true },
           queueItem,
           ...breaksAndClinic,
-          ...base.slice(1 + breaksAndClinic.length),
+          { label: 'Online Consultations', to: '/doctor/online-consultations', icon: 'Video', match: 'online-consultations' },
+          { label: 'Patients', to: '/dashboard/patients', icon: 'Users', match: 'patients' },
+          { label: 'Profile', to: '/dashboard/profile', icon: 'UserCircle' },
+          { label: 'Settings', to: '/dashboard/settings', icon: 'Settings' },
         ];
       }
       return base;
